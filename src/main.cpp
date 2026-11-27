@@ -82,6 +82,7 @@
 #include <Update.h>                 // browser OTA: self-flash an uploaded .bin
 #endif
 #include <esp_system.h>             // esp_reset_reason() for /health
+#include <errno.h>
 #include <SD.h>                     // /sdput: write theme files straight to the microSD
 #include <esp_heap_caps.h>          // largest-free-block metric (heap health)
 #include <esp_wifi.h>               // WiFi driver control (reset must survive the reboot)
@@ -3313,6 +3314,70 @@ void setup() {
         d.close();
         snprintf(line, sizeof(line), "%d file(s)\n", n);
         g_web.sendContent(line, strlen(line));
+        g_web.sendContent("", 0);
+    });
+    // What the card actually is and whether it takes a write. "mkdir failed" on its own
+    // cannot tell a read-only card from a bus that drops writes from a filesystem the
+    // driver mounted but does not understand, and those need different fixes. This
+    // reports the mount, lists the root, then creates, writes, reads back and removes a
+    // scratch file and directory, printing errno at each step.
+    g_web.on("/sdinfo", []{
+        g_web.setContentLength(CONTENT_LENGTH_UNKNOWN);
+        g_web.send(200, "text/plain", "");
+        char line[192];
+        auto out = [&](const char *fmt, auto... a) {
+            snprintf(line, sizeof(line), fmt, a...);
+            g_web.sendContent(line, strlen(line));
+        };
+        if (!sdcard::mounted()) { out("mounted no\n"); g_web.sendContent("", 0); return; }
+        const uint8_t t = SD.cardType();
+        out("mounted yes  type %s  spi %u MHz\n",
+            t == CARD_MMC ? "MMC" : t == CARD_SD ? "SDSC" : t == CARD_SDHC ? "SDHC" : "UNKNOWN",
+            (unsigned)(sdcard::spiHz() / 1000000));
+        out("card %llu MB  fs total %llu MB  used %llu KB\n",
+            (unsigned long long)(SD.cardSize() >> 20),
+            (unsigned long long)(SD.totalBytes() >> 20),
+            (unsigned long long)(SD.usedBytes() >> 10));
+        out("root:\n");
+        File root = SD.open("/");
+        if (!root || !root.isDirectory()) out("  (cannot open /)\n");
+        else {
+            int n = 0;
+            for (File f = root.openNextFile(); f && n < 40; f = root.openNextFile(), ++n) {
+                out("  %-4s %10lu  %s\n", f.isDirectory() ? "dir" : "file",
+                    (unsigned long)f.size(), f.name());
+                f.close();
+            }
+            root.close();
+        }
+        File th = SD.open("/themes");
+        out("/themes exists %d  isDir %d\n", SD.exists("/themes") ? 1 : 0,
+            (th && th.isDirectory()) ? 1 : 0);
+        if (th) th.close();
+
+        errno = 0;
+        bool ok = SD.mkdir("/sdinfo_dir");
+        out("mkdir /sdinfo_dir   %s  errno %d (%s)\n", ok ? "ok" : "FAIL", errno, strerror(errno));
+        errno = 0;
+        File w = SD.open("/sdinfo.txt", FILE_WRITE);
+        out("open  /sdinfo.txt w %s  errno %d (%s)\n", w ? "ok" : "FAIL", errno, strerror(errno));
+        if (w) {
+            static const char probe[] = "orb sdinfo probe";
+            const size_t wr = w.write((const uint8_t *)probe, sizeof(probe) - 1);
+            errno = 0;
+            w.flush();
+            out("write %u/%u bytes, flush errno %d (%s)\n", (unsigned)wr,
+                (unsigned)(sizeof(probe) - 1), errno, strerror(errno));
+            w.close();
+            File r = SD.open("/sdinfo.txt", FILE_READ);
+            char back[32] = "";
+            const int got = r ? r.readBytes(back, sizeof(back) - 1) : -1;
+            if (got > 0) back[got] = '\0';
+            if (r) r.close();
+            out("read back %d bytes: '%s'\n", got, back);
+            SD.remove("/sdinfo.txt");
+        }
+        if (ok) SD.rmdir("/sdinfo_dir");
         g_web.sendContent("", 0);
     });
     g_web.on("/reboot", []{
