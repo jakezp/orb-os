@@ -82,3 +82,13 @@ bool sdcard::begin() {
 bool sdcard::mounted() { return s_mounted; }
 uint64_t sdcard::sizeBytes() { return s_sizeBytes; }
 uint32_t sdcard::spiHz() { return s_spiHz; }
+
+bool sdcard::remountAt(uint32_t hz) {
+    SD.end();
+    delay(20);
+    s_mounted = SD.begin(SD_PIN_CS, s_sdSpi, hz) && SD.cardType() != CARD_NONE;
+    s_spiHz = s_mounted ? hz : 0;
+    if (s_mounted) s_sizeBytes = SD.cardSize();
+    Serial.printf("[sd] remount at %u kHz: %s\n", (unsigned)(hz / 1000), s_mounted ? "ok" : "FAILED");
+    return s_mounted;
+}

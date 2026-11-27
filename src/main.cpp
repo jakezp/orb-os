@@ -83,6 +83,9 @@
 #endif
 #include <esp_system.h>             // esp_reset_reason() for /health
 #include <errno.h>
+// Write diagnostics kept by the vendored SD driver (lib/SD/src/sd_diskio.cpp).
+extern uint32_t orb_sd_busy_max_ms, orb_sd_write_errors;
+extern uint8_t  orb_sd_last_data_token;
 #include <SD.h>                     // /sdput: write theme files straight to the microSD
 #include <esp_heap_caps.h>          // largest-free-block metric (heap health)
 #include <esp_wifi.h>               // WiFi driver control (reset must survive the reboot)
@@ -3329,6 +3332,13 @@ void setup() {
             snprintf(line, sizeof(line), fmt, a...);
             g_web.sendContent(line, strlen(line));
         };
+        // ?hz=N remounts at that SPI clock first, to tell a bus that cannot hold its
+        // speed on writes from a card that refuses them at any speed.
+        if (g_web.hasArg("hz")) {
+            const uint32_t hz = (uint32_t)g_web.arg("hz").toInt();
+            if (hz >= 100000 && hz <= 40000000)
+                out("remount at %u kHz: %s\n", (unsigned)(hz / 1000), sdcard::remountAt(hz) ? "ok" : "FAILED");
+        }
         if (!sdcard::mounted()) { out("mounted no\n"); g_web.sendContent("", 0); return; }
         const uint8_t t = SD.cardType();
         out("mounted yes  type %s  spi %u MHz\n",
@@ -3378,6 +3388,42 @@ void setup() {
             SD.remove("/sdinfo.txt");
         }
         if (ok) SD.rmdir("/sdinfo_dir");
+
+        // ?stress=KB writes that much in 4 KB chunks, the size a theme PNG arrives in, and
+        // times every chunk. A 16-byte probe passing says little about a 400 KB plate.
+        const int stressKb = g_web.hasArg("stress") ? g_web.arg("stress").toInt() : 0;
+        if (stressKb > 0 && stressKb <= 4096) {
+            static uint8_t chunk[4096];
+            for (size_t i = 0; i < sizeof(chunk); ++i) chunk[i] = (uint8_t)(i * 31 + 7);
+            const uint32_t busy0 = orb_sd_busy_max_ms, err0 = orb_sd_write_errors;
+            orb_sd_busy_max_ms = 0;
+            File s = SD.open("/sdinfo_stress.bin", FILE_WRITE);
+            if (!s) out("stress: open FAIL errno %d (%s)\n", errno, strerror(errno));
+            else {
+                const uint32_t t0 = millis();
+                uint32_t slowest = 0;
+                int done = 0;
+                for (; done < stressKb / 4; ++done) {
+                    const uint32_t c0 = millis();
+                    const size_t wr = s.write(chunk, sizeof(chunk));
+                    const uint32_t dt = millis() - c0;
+                    if (dt > slowest) slowest = dt;
+                    if (wr != sizeof(chunk)) {
+                        out("stress: chunk %d wrote %u/4096 after %u ms\n", done, (unsigned)wr, (unsigned)dt);
+                        break;
+                    }
+                }
+                s.close();
+                const uint32_t ms = millis() - t0;
+                out("stress: %d/%d chunks in %u ms (%u KB/s), slowest chunk %u ms\n", done, stressKb / 4,
+                    (unsigned)ms, (unsigned)(ms ? done * 4000u / ms : 0), (unsigned)slowest);
+                SD.remove("/sdinfo_stress.bin");
+            }
+            (void)busy0;
+            out("driver: longest busy %u ms, data-response errors %u (last token 0x%02x)\n",
+                (unsigned)orb_sd_busy_max_ms, (unsigned)(orb_sd_write_errors - err0),
+                (unsigned)orb_sd_last_data_token);
+        }
         g_web.sendContent("", 0);
     });
     g_web.on("/reboot", []{

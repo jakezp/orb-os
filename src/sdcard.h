@@ -8,5 +8,6 @@ namespace sdcard {
     bool begin();          // mounts at /sd; false if no card is present
     bool mounted();
     uint64_t sizeBytes();
-    uint32_t spiHz();      // bus speed the card was negotiated at, 0 if not mounted
+    uint32_t spiHz();
+    bool remountAt(uint32_t hz);   // diagnostics: SD.end() then mount at exactly this clock      // bus speed the card was negotiated at, 0 if not mounted
 }
