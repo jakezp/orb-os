@@ -135,7 +135,7 @@ static int                   g_nightTo   = NIGHT_TO_DEFAULT;
 static bool                  g_nightActive = false;
 static int                   g_chimeIdx = 0;                         // selected chime (Settings/NVS)
 static bool                  g_soundRadar = false;                   // on-device: radar pings on/off
-static bool                  g_specialAlert = true;                  // Settings > Sound > Special alert (NVS sndSpecial)
+static bool                  g_specialAlert = false;                 // Settings > Sound > Special alert (NVS sndSpecial); off until the owner opts in
 static bool                  g_soundChime = false;                   // on-device: top-of-hour clock chime
 static int                   g_alertMode = 2;                        // 0=off 1=emergencies 2=new+emergencies (web/NVS)
 static float                 g_proximityKm = 0.0f;                   // proximity alert radius, km (0=off) (web/NVS)
@@ -751,7 +751,7 @@ static void loadSettings() {
     g_nightFrom        = constrain(p.getInt("nightFrom", NIGHT_FROM_DEFAULT), 0, 23);
     g_nightTo          = constrain(p.getInt("nightTo", NIGHT_TO_DEFAULT), 0, 23);
     g_soundRadar       = p.getBool("sndRadar", false);
-    g_specialAlert     = p.getBool("sndSpecial", true);
+    g_specialAlert     = p.getBool("sndSpecial", false);   // off by default: an update must not start pinging
     g_soundChime       = p.getBool("sndChime", false);
     g_alertMode        = p.getInt("alertmode", 2);
     g_proximityKm      = p.getFloat("proxkm", 0.0f);
