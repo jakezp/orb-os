@@ -8,6 +8,12 @@
 // docs/ARCHITECTURE.md.
 void ui_create(void);            // build the whole UI on the active screen
 void ui_on_data_updated(void);   // refresh the detail card + weather after radar::update()
+// Touch: the detail card for one aircraft (radar snapshot index), opened by a tap and kept
+// up, following that aircraft by hex, until ui_touch_card_hide(). Independent of the
+// knob's selection.
+void ui_touch_card_show(int idx);
+void ui_touch_card_hide(void);
+bool ui_touch_card_showing(void);
 void ui_show_view(int idx);      // 0 = Flight Tracker, 1 = Weather Radar
 
 // The weather map's background picture. UI THREAD ONLY: it decodes from the SD card, and

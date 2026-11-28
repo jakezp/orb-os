@@ -15,8 +15,10 @@ static bool cst_read_reg(uint16_t reg, uint8_t *data, uint8_t len) {
     Wire.beginTransmission((uint8_t)I2C_ADDR_TOUCH);
     Wire.write((uint8_t)(reg >> 8));
     Wire.write((uint8_t)(reg & 0xFF));
-    if (Wire.endTransmission(true) != 0) return false;
-    delayMicroseconds(500);                       // chip needs a moment before the read
+    // Repeated start, no STOP between the register address and the read. Waveshare's
+    // esp_lcd driver reads this way (transmit-receive); with a STOP in between the chip
+    // answers with whatever its buffer holds, and the frame marker is missing.
+    if (Wire.endTransmission(false) != 0) return false;
     if (Wire.requestFrom((uint8_t)I2C_ADDR_TOUCH, len) < len) return false;
     for (uint8_t i = 0; i < len; ++i) data[i] = Wire.read();
     return true;
@@ -43,10 +45,26 @@ bool touch_begin() {
     return true;
 }
 
+static uint8_t  s_raw[CST9217_DATA_LEN], s_good[CST9217_DATA_LEN];
+static uint32_t s_busFails = 0, s_badFrames = 0, s_reads = 0, s_goodFrames = 0;
+
+void touch_debug(uint8_t raw[10], uint32_t *busFails, uint32_t *badFrames, uint32_t *reads) {
+    memcpy(raw, s_raw, CST9217_DATA_LEN);
+    *busFails = s_busFails; *badFrames = s_badFrames; *reads = s_reads;
+}
+void touch_debug_good(uint8_t good[10], uint32_t *goodFrames, int *intLevel) {
+    memcpy(good, s_good, CST9217_DATA_LEN);
+    *goodFrames = s_goodFrames;
+    *intLevel = digitalRead(PIN_TP_INT);
+}
+
 bool touch_read(uint16_t *ox, uint16_t *oy) {
     uint8_t d[CST9217_DATA_LEN];
-    if (!cst_read_reg(CST9217_REG_DATA, d, CST9217_DATA_LEN)) return false;
-    if (d[6] != CST9217_ACK) return false;
+    ++s_reads;
+    if (!cst_read_reg(CST9217_REG_DATA, d, CST9217_DATA_LEN)) { ++s_busFails; return false; }
+    memcpy(s_raw, d, sizeof(d));
+    if (d[6] != CST9217_ACK) { ++s_badFrames; return false; }
+    ++s_goodFrames; memcpy(s_good, d, sizeof(d));
 
     const uint8_t points = d[5] & 0x7F;
     if (points == 0) return false;

@@ -246,18 +246,38 @@ static void fold_ascii(char *s) {
 }
 
 // ----------------------------------------------------------------- detail card
+// The aircraft a TAP asked about, by hex, or "" for none. Separate from the knob's
+// selection on purpose: a tapped card stays up until the next tap, while the knob's
+// selection clears itself after SELECT_IDLE_MS, and the design's own selection banners
+// (which a knob selection draws) would repeat the card's text in a second look.
+static char s_touchHex[8] = "";
+
+static bool touch_card_info(AcInfo &out) {
+    for (int i = 0, n = radar::count(); i < n; ++i)
+        if (radar::info(i, out) && strcmp(out.hex, s_touchHex) == 0) return true;
+    return false;
+}
+
 static void refresh_card(void) {
+    AcInfo in;
+    const bool touch = s_touchHex[0] != 0;
 #if CUSTOM_HAS_RADAR_STYLE
     // A pushed design's own selection banners (callsign/stats/route, styled and
-    // positioned in the editor) fully replace this generic card — showing both
-    // would double up the same info in two different looks on the same screen.
-    if (s_card)        lv_obj_add_flag(s_card, LV_OBJ_FLAG_HIDDEN);
-    if (s_photo)       lv_obj_add_flag(s_photo, LV_OBJ_FLAG_HIDDEN);
-    if (s_photoCredit) lv_obj_add_flag(s_photoCredit, LV_OBJ_FLAG_HIDDEN);
-    return;
+    // positioned in the editor) fully replace this generic card for a KNOB selection —
+    // showing both would double up the same info in two different looks on the same
+    // screen. A tap is the exception: it asks for this card by name, and selects nothing.
+    if (!touch) {
+        if (s_card)        lv_obj_add_flag(s_card, LV_OBJ_FLAG_HIDDEN);
+        if (s_photo)       lv_obj_add_flag(s_photo, LV_OBJ_FLAG_HIDDEN);
+        if (s_photoCredit) lv_obj_add_flag(s_photoCredit, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
 #endif
-    AcInfo in;
-    if (!radar::selected(in)) {
+    if (touch) {
+        // An aircraft that has flown out of the feed keeps its last reading on the card
+        // rather than vanishing from under the reader; the next tap closes it.
+        if (!touch_card_info(in)) return;
+    } else if (!radar::selected(in)) {
         lv_obj_add_flag(s_card, LV_OBJ_FLAG_HIDDEN);
         if (s_photo)       lv_obj_add_flag(s_photo, LV_OBJ_FLAG_HIDDEN);
         if (s_photoCredit) lv_obj_add_flag(s_photoCredit, LV_OBJ_FLAG_HIDDEN);
@@ -302,6 +322,15 @@ static void refresh_card(void) {
         lv_label_set_text(s_cardRoute, rt);
     } else {
         lv_label_set_text(s_cardRoute, "Looking up route...");     // pending: lookup in flight
+    }
+
+    // A tapped card carries no photo. The fetch is TLS plus a PSRAM image buffer, and
+    // this card is meant to be the light, quick glance.
+    if (touch) {
+        if (s_photo)       lv_obj_add_flag(s_photo, LV_OBJ_FLAG_HIDDEN);
+        if (s_photoCredit) lv_obj_add_flag(s_photoCredit, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_card);
+        return;
     }
 
     // aircraft photo (planespotters), shown above the card when one is available
@@ -954,6 +983,23 @@ static void refresh_active_tile(void) {
     if (!s_tv) return;
     if (lv_tileview_get_tile_act(s_tv) == s_tileWeather) build_weather();
 }
+
+void ui_touch_card_show(int idx) {
+    AcInfo in;
+    if (!s_card || !radar::info(idx, in)) return;
+    snprintf(s_touchHex, sizeof(s_touchHex), "%s", in.hex);
+    s_lastRouteReq[0] = 0;   // ask for this callsign's route even if the knob asked before
+    refresh_card();
+}
+
+void ui_touch_card_hide(void) {
+    if (!s_touchHex[0]) return;
+    s_touchHex[0] = 0;
+    if (s_card) lv_obj_add_flag(s_card, LV_OBJ_FLAG_HIDDEN);
+    refresh_card();          // hand the space back to whatever the knob has selected
+}
+
+bool ui_touch_card_showing(void) { return s_touchHex[0] != 0; }
 
 void ui_on_data_updated(void) {
     refresh_card();

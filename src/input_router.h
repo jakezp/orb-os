@@ -14,4 +14,8 @@ namespace input_router {
     void dispatch(int delta, bool pressed);
     // Every loop pass. Handles reversals even when their net detent delta is zero.
     void tick();
+    // Open the app switcher the way a rock does, from a gesture that is not the knob (a
+    // touch swipe up). Clears a "Ready" notice or the knob-help panel first instead, the
+    // same as any other input would, and does nothing if the switcher is already up.
+    void openMenu();
 }

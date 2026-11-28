@@ -69,6 +69,16 @@ bool take_rock() {
 
 }  // namespace
 
+void input_router::openMenu() {
+    if (update_ui::awaitingAck()) { update_ui::ackReady(); return; }
+    if (knob_help::showing())     { knob_help::dismiss();  return; }
+    if (app_shell::browsing()) return;
+#if defined(ESP_PLATFORM)
+    display::markInput(lv_tick_get());
+#endif
+    open_from_rock();
+}
+
 void input_router::tick() {
     if (knob::lastRockMs() != 0 && knob::lastRockMs() != s_firedAt) dispatch(0, false);
 }

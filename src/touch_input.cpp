@@ -1,0 +1,172 @@
+#include "touch_input.h"
+#if defined(ESP_PLATFORM)
+#include <Arduino.h>
+#include <math.h>
+#include "config.h"
+#include "touch_cst9217.h"
+#include "input_router.h"
+#include "app_shell.h"
+#include "radar_view.h"
+#include "ui.h"
+#include "display.h"
+#include "update_ui.h"
+#include "knob_help.h"
+#include "wind_notice.h"
+
+namespace {
+
+// One I2C read per pass would cost about 1 ms of the loop for nothing: a finger does not
+// move far in 15 ms, and gestures are judged over hundreds of them.
+constexpr uint32_t POLL_MS      = 15;
+// A lift has to be seen twice. touch_read() also returns false on an I2C hiccup, and one
+// bad read in the middle of a drag would otherwise end it and fire a tap or swipe.
+constexpr int      LIFT_READS   = 2;
+constexpr uint32_t TAP_MAX_MS   = 450;
+constexpr int      TAP_SLOP_PX  = 18;    // movement still counted as a tap
+constexpr int      SWIPE_MIN_PX = 70;    // vertical travel that makes a swipe
+constexpr uint32_t SWIPE_MAX_MS = 800;
+constexpr int      DETENT_PX    = 38;    // drag distance per knob detent
+// On screens that scroll, a drag is a turn, so "swipe up for the menu" has to be told
+// apart by where it starts: the bottom band of the glass, like a phone's home gesture.
+constexpr int      EDGE_BAND_PX = 80;
+
+bool     s_down = false;
+bool     s_swallow = false;   // this touch woke the screen; act on none of it
+bool     s_edge = false;      // began in the bottom band of a scrolling screen
+bool     s_moved = false;
+bool     s_scrolled = false;
+int      s_lifts = 0;
+uint32_t s_lastPoll = 0, s_downMs = 0;
+int      s_x0 = 0, s_y0 = 0, s_x = 0, s_y = 0, s_yRef = 0;
+uint32_t s_taps = 0, s_swipes = 0, s_detents = 0, s_touches = 0;
+const char *s_last = "none";
+
+bool scrolling_screen() { return app_shell::browsing() || app_shell::captured(); }
+
+// Panel coordinates to the coordinates the UI was drawn in. display::setRotation turns the
+// picture clockwise by any angle, so a point on the glass is the drawn point turned the
+// same way; turning it back finds what is under the finger.
+void to_ui(int &x, int &y) {
+    const uint16_t deg = display::rotation();
+    if (deg == 0) return;
+    const float r = -deg * (float)M_PI / 180.0f;
+    const float cx = SCREEN_W / 2.0f, cy = SCREEN_H / 2.0f;
+    const float dx = x - cx, dy = y - cy;
+    x = (int)lroundf(cx + dx * cosf(r) - dy * sinf(r));
+    y = (int)lroundf(cy + dx * sinf(r) + dy * cosf(r));
+}
+
+void on_tap(int x, int y) {
+    ++s_taps; s_last = "tap";
+    // A notice that wants acknowledging takes the tap, the same as it takes a push.
+    if (update_ui::awaitingAck() || knob_help::showing()) { input_router::dispatch(0, true); return; }
+    if (ui_touch_card_showing()) { ui_touch_card_hide(); return; }
+    if (!scrolling_screen() && !wind_notice::showing() &&
+        app_shell::index() == app_shell::APP_FLIGHT) {
+        const int hit = radar::hitTest(x, y);
+        if (hit >= 0) ui_touch_card_show(hit);
+        // Empty sky does nothing, as the push does nothing on this screen.
+        return;
+    }
+    input_router::dispatch(0, true);
+}
+
+void on_release(uint32_t now) {
+    const int dx = s_x - s_x0, dy = s_y - s_y0;
+    const uint32_t held = now - s_downMs;
+    if (!s_moved && held <= TAP_MAX_MS) { on_tap(s_x0, s_y0); return; }
+    const bool swipeUp = dy <= -SWIPE_MIN_PX && abs(dy) * 2 > abs(dx) * 3 && held <= SWIPE_MAX_MS;
+    if (swipeUp && !s_scrolled && (!scrolling_screen() || s_edge)) {
+        ++s_swipes; s_last = "swipe up";
+        ui_touch_card_hide();
+        input_router::openMenu();
+    }
+}
+
+}  // namespace
+
+void touch_input::begin() {
+    touch_begin();
+}
+
+bool touch_input::poll(bool screenIdle) {
+    // A card left up over anything but the Flight Tracker scope is a card nobody can see
+    // to dismiss. Enforced here, every pass, rather than at each way of leaving the screen.
+    if (ui_touch_card_showing() &&
+        (app_shell::browsing() || app_shell::index() != app_shell::APP_FLIGHT))
+        ui_touch_card_hide();
+
+    const uint32_t now = millis();
+    if (now - s_lastPoll < POLL_MS) return s_down;
+    s_lastPoll = now;
+
+    uint16_t rx, ry;
+    const bool pressed = touch_read(&rx, &ry);
+    if (pressed) {
+        int x = rx, y = ry;
+        to_ui(x, y);
+        s_lifts = 0;
+        if (!s_down) {
+            s_down = true;
+            ++s_touches;
+            s_swallow = screenIdle;
+            s_moved = s_scrolled = false;
+            s_downMs = now;
+            s_x0 = s_x = x; s_y0 = s_y = s_yRef = y;
+            s_edge = scrolling_screen() && y >= SCREEN_H - EDGE_BAND_PX;
+            return true;
+        }
+        s_x = x; s_y = y;
+        if (abs(s_x - s_x0) > TAP_SLOP_PX || abs(s_y - s_y0) > TAP_SLOP_PX) s_moved = true;
+        // Live scrolling: one detent per DETENT_PX of vertical travel, delivered as the
+        // finger moves rather than on lift, so a list follows the finger. Finger up is a
+        // turn left, finger down a turn right.
+        if (!s_swallow && !s_edge && scrolling_screen() &&
+            abs(s_y - s_y0) > abs(s_x - s_x0)) {
+            const int steps = (s_y - s_yRef) / DETENT_PX;
+            if (steps != 0) {
+                s_yRef += steps * DETENT_PX;
+                s_scrolled = true;
+                s_detents += abs(steps); s_last = "scroll";
+                display::noteActivity();
+                input_router::dispatch(steps, false);
+            }
+        }
+        return true;
+    }
+    if (!s_down) return false;
+    if (++s_lifts < LIFT_READS) return true;
+    s_down = false;
+    if (!s_swallow) on_release(now);
+    return true;
+}
+
+void touch_input::describe(char *out, unsigned cap) {
+    uint8_t raw[10]; uint32_t bus, bad, reads;
+    touch_debug(raw, &bus, &bad, &reads);
+    uint8_t good[10]; uint32_t goodN; int intLvl;
+    touch_debug_good(good, &goodN, &intLvl);
+    const int used = snprintf(out, cap,
+             "good %lu  INT pin %d\n"
+             "last good %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+             (unsigned long)goodN, intLvl,
+             good[0], good[1], good[2], good[3], good[4], good[5], good[6], good[7], good[8], good[9]);
+    if (used < 0 || (unsigned)used >= cap) return;
+    out += used; cap -= used;
+    snprintf(out, cap,
+             "reads %lu  bus-fails %lu  bad-frames %lu\n"
+             "raw %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n"
+             "down %d  at %d,%d (start %d,%d)\n"
+             "touches %lu  taps %lu  swipes %lu  detents %lu  last %s\n",
+             (unsigned long)reads, (unsigned long)bus, (unsigned long)bad,
+             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9],
+             s_down ? 1 : 0, s_x, s_y, s_x0, s_y0,
+             (unsigned long)s_touches, (unsigned long)s_taps, (unsigned long)s_swipes,
+             (unsigned long)s_detents, s_last);
+}
+
+#else
+void touch_input::describe(char *out, unsigned cap) { if (cap) out[0] = 0; }
+void touch_input::begin() {}
+bool touch_input::poll(bool) { return false; }
+#endif

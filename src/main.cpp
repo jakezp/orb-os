@@ -47,6 +47,7 @@
 #include "rtc_pcf85063.h"            // PCF85063 RTC (offline clock + date)
 #include "audio.h"                   // ES8311 alert pings
 #include "knob.h"                    // rotary encoder on the 8-pin header
+#include "touch_input.h"             // touchscreen gestures, routed as knob input
 #include "app_shell.h"               // "channel changer": knob flips between apps
 #include "input_router.h"            // shared knob->app_shell routing (device + sim)
 #include "diag_log.h"                // RTC-memory event ring buffer, survives a reboot
@@ -2890,6 +2891,7 @@ void setup() {
     ui_set_wx_zoom(g_wxZoomTier);                 // apply saved weather map zoom tier
 
     knob::begin();     // rotary encoder on GPIO16/17/18
+    touch_input::begin();   // CST9217: tap / swipe / drag, mapped onto the knob
 
     // --- App shell: the knob flips between full-screen apps ------------------
     // Clock goes first (app index 0, the boot app) on purpose: it's the only app that
@@ -3426,6 +3428,11 @@ void setup() {
         }
         g_web.sendContent("", 0);
     });
+    g_web.on("/touch", []{   // touch controller + gesture counters (touch_input)
+        char buf[384];
+        touch_input::describe(buf, sizeof(buf));
+        g_web.send(200, "text/plain", buf);
+    });
     g_web.on("/reboot", []{
         g_web.send(200, "text/plain", "rebooting");
         update_ui::rebooting();     // no-op unless the update overlay is up
@@ -3776,6 +3783,13 @@ void loop() {
         if (pressed) diag::log("push (app %s, browsing=%d, captured=%d)",
                                app_shell::name(), app_shell::browsing(), app_shell::captured());
         input_router::dispatch((int)kd, pressed);           // same 3-mode routing the sim uses
+    }
+    // Touch, after the knob so a turn and a tap in the same pass land in that order. It
+    // wakes the screen the way the knob does; a touch that lands on a dimmed screen is only
+    // a wake (touch_input swallows the rest of it).
+    if (touch_input::poll(g_idle)) {
+        display::noteActivity();
+        if (g_idle) { g_idle = false; applyBrightness(); }
     }
     input_router::tick();                                    // a settling rock, resolved without new input
 
