@@ -2459,6 +2459,44 @@ $('#f').onchange=async e=>{
 };
 </script>)HTML";
 
+// The /wifi page: scan, pick (or type) a network, enter its password, join.
+static const char WIFI_PAGE[] PROGMEM = R"HTML(<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Orb WiFi</title><style>
+*{box-sizing:border-box}body{font:16px system-ui;margin:0;padding:22px 18px 60px;background:#101418;color:#e8edf2;max-width:520px}
+h1{font-size:20px;margin:0 0 4px}p{color:#98a2ad;line-height:1.5;margin:4px 0 14px}
+.row{display:flex;justify-content:space-between;padding:11px 14px;border:1px solid #29323b;border-radius:12px;margin-bottom:7px;background:#161c22;cursor:pointer}
+.row:hover,.row.on{border-color:#e05a3a}.dim{color:#6a7480;font-size:13px}
+input{font:16px system-ui;width:100%;padding:10px 12px;margin:6px 0 10px;border:1px solid #3a444f;border-radius:9px;background:#161c22;color:#fff}
+button{font:15px system-ui;padding:9px 14px;border:1px solid #3a444f;border-radius:9px;background:none;color:#c7ced6;cursor:pointer;margin-right:6px}
+#m{margin-top:12px;white-space:pre-wrap}.ok{color:#7ddb8a}.bad{color:#ff8a6a}
+</style>
+<h1>WiFi</h1><p id=cur>Connected to …</p>
+<button id=scan>Scan</button><div id=list style="margin-top:12px"></div>
+<form id=f><input id=ssid placeholder="Network name" autocomplete=off required>
+<input id=pass type=password placeholder="Password (blank for an open network)" autocomplete=current-password>
+<button>Join</button></form><div id=m></div>
+<script>
+const $=s=>document.querySelector(s),m=$('#m');
+const say=(t,c)=>{m.textContent=t;m.className=c||''};
+fetch('/wifi/status').then(r=>r.json()).then(d=>$('#cur').textContent='Connected to '+(d.current||'nothing'));
+$('#scan').onclick=async()=>{$('#list').textContent='Scanning…';await fetch('/wifi/scan',{method:'POST'});
+ for(let i=0;i<20;i++){await new Promise(r=>setTimeout(r,700));const d=await (await fetch('/wifi/networks')).json();
+  if(d.scanning)continue;const L=$('#list');L.textContent='';
+  for(const n of d.networks){const r=document.createElement('div');r.className='row';
+   const a=document.createElement('span');a.textContent=n.ssid;const b=document.createElement('span');b.className='dim';
+   b.textContent=(n.open?'open · ':'')+n.rssi+' dBm';r.append(a,b);r.onclick=()=>{$('#ssid').value=n.ssid;$('#pass').focus();
+   document.querySelectorAll('.row').forEach(x=>x.classList.remove('on'));r.classList.add('on')};L.append(r)}
+  if(!d.networks.length)L.textContent='No networks found.';return}};
+$('#f').onsubmit=async e=>{e.preventDefault();const b=new URLSearchParams({ssid:$('#ssid').value,pass:$('#pass').value});
+ const r=await fetch('/wifi/join',{method:'POST',body:b});if(r.status!==202){say(await r.text(),'bad');return}
+ say('Joining '+$('#ssid').value+'…');
+ for(let i=0;i<40;i++){await new Promise(r=>setTimeout(r,1000));let d;
+  try{d=await (await fetch('/wifi/status')).json()}catch(x){say('Joined. The Orb is restarting on '+$('#ssid').value+'. Find it again at http://theorb.local once your device is on that network.','ok');return}
+  if(d.state==='joined'){say('Joined. The Orb is restarting on '+$('#ssid').value+'. Find it again at http://theorb.local once your device is on that network.','ok');return}
+  if(d.state!=='joining'){say('Could not join: '+(d.why||'check the password')+'. The Orb is back on its previous network.','bad');return}}
+ say('Still trying… check the Orb.','bad')};
+</script>)HTML";
+
 static void handleSdPutUpload() {
     HTTPUpload &up = g_web.upload();
     if (up.status == UPLOAD_FILE_START) {
@@ -3760,6 +3798,34 @@ void setup() {
     g_web.on("/legacy", gatedPage(handleLegacyConfig));   // the old configuration form, unadvertised
     g_web.on("/save", HTTP_POST, gated(handleSave));
     g_web.on("/wifi", HTTP_POST, gated(handleWifi));
+    // Choose the network from a browser instead of the knob. The same join the cable and the
+    // Settings screen use: the old network is backed up, the new one is tried without being
+    // saved, and only a join that actually happened is written; a failure restores the old one.
+    // Every route needs a web session: the page takes a WiFi password.
+    g_web.on("/wifi", HTTP_GET, gatedPage([]{ g_web.send_P(200, "text/html", WIFI_PAGE); }));
+    g_web.on("/wifi/scan", HTTP_POST, gated([]{ host_wifi_scan_start(); g_web.send(202, "text/plain", ""); }));
+    g_web.on("/wifi/networks", HTTP_GET, gated([]{
+        static char names[16][33]; static int8_t rssi[16]; static bool open[16];
+        const int n = host_wifi_scan_result(names, rssi, open, 16);
+        String out = n < 0 ? "{\"scanning\":true,\"networks\":[]}" : "{\"scanning\":false,\"networks\":[";
+        for (int i = 0; n > 0 && i < n; ++i) {
+            String name = names[i]; name.replace("\\", "\\\\"); name.replace("\"", "\\\"");
+            out += (i ? ",{\"ssid\":\"" : "{\"ssid\":\"") + name + "\",\"rssi\":" + String(rssi[i]) + ",\"open\":" + (open[i] ? "true" : "false") + "}";
+        }
+        if (n >= 0) out += "]}";
+        g_web.send(200, "application/json", out);
+    }));
+    g_web.on("/wifi/join", HTTP_POST, gated([]{
+        const String ssid = g_web.arg("ssid"), pass = g_web.arg("pass");
+        const bool ok = serial_wifi_join(ssid.c_str(), pass.c_str());
+        g_web.send(ok ? 202 : 409, "text/plain", ok ? "joining" : "a join is already running, or the name is too long");
+    }));
+    g_web.on("/wifi/status", HTTP_GET, gated([]{
+        const char *why = ""; const int st = serial_wifi_join_status(&why);
+        String w = why; w.replace("\"", "'");
+        g_web.send(200, "application/json", String("{\"state\":\"") + (st == 0 ? "joining" : st == 1 ? "joined" : "idle") +
+                   "\",\"why\":\"" + w + "\",\"current\":\"" + WiFi.SSID() + "\"}");
+    }));
     g_web.on("/bright", gated(handleBright));
     g_web.on("/vol", gated(handleVol));
     g_web.on("/alerts", gated(handleAlerts));

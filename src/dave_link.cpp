@@ -247,7 +247,16 @@ bool json_str(const uint8_t *body, size_t len, const char *key, char *out, size_
         if (memcmp(p, pat, pl) != 0) continue;
         p += pl;
         size_t n = 0;
-        while (p < end && *p != '"' && n + 1 < cap) out[n++] = *p++;
+        // JSON escapes: Apple's encoder writes "/" as "\/", and base64 is full of slashes.
+        while (p < end && *p != '"' && n + 1 < cap) {
+            if (*p == '\\' && p + 1 < end) {
+                ++p;
+                const char e = *p++;
+                out[n++] = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e;   // \/ \" \\ stay as themselves
+                continue;
+            }
+            out[n++] = *p++;
+        }
         out[n] = '\0';
         return true;
     }
