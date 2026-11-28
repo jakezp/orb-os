@@ -502,27 +502,6 @@ void assistant::pauseWake(bool) {}
 int assistant::wakeGain() { return 1; }
 void assistant::tick() {}
 void assistant::setWake(bool) {}
-bool assistant::wakeSelfTest(char *out, size_t cap) {
-    if (!wake_word::active()) { snprintf(out, cap, "{\"ok\":false,\"error\":\"detector not running\"}"); return false; }
-    s_wakeTesting = true;
-    vTaskDelay(pdMS_TO_TICKS(300));          // let the listener finish its frame and pause
-    wake_word::reset();
-    const wake_word::Stats before = wake_word::stats();
-    const size_t n = sizeof(kWakeTestClip) / sizeof(kWakeTestClip[0]);
-    float maxp = 0; int fired = 0;
-    for (size_t i = 0; i < n; i += FRAME) {
-        const size_t k = (n - i) < (size_t)FRAME ? (n - i) : (size_t)FRAME;
-        if (wake_word::feed(kWakeTestClip + i, k)) ++fired;
-        const float p = wake_word::stats().lastProbability;
-        if (p > maxp) maxp = p;
-    }
-    const wake_word::Stats after = wake_word::stats();
-    wake_word::reset();
-    s_wakeTesting = false;
-    snprintf(out, cap, "{\"ok\":true,\"samples\":%u,\"features\":%lu,\"invokes\":%lu,\"maxProbability\":%.3f,\"detections\":%d}",
-             (unsigned)n, (unsigned long)(after.features - before.features), (unsigned long)(after.invokes - before.invokes), maxp, fired);
-    return fired > 0;
-}
 
 bool assistant::wakeOn() { return false; }
 const char *assistant::wakeWord() { return ""; }
