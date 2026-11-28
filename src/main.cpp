@@ -34,6 +34,7 @@
 #include "orb_link.h"
 #include "theme_pull.h"      // USB serial command channel: how a browser (Orb Studio) talks to this device
 #include "custom_weld.h"   // CUSTOM_WELD_HASH — lets a push tell whether new firmware is needed
+#include "night_mode.h"    // night_window_active / night_cap_brightness (portable, host-tested)
 #include "orb_time.h"      // one honest read of the wall clock; NOT Arduino's retrying getLocalTime
 #include "theme_style.h"   // per-theme app roster (theme_style::apps())
 #include "clock_wind.h"    // the clock's virtual mainspring, THEME_CAPS 37
@@ -122,6 +123,13 @@ static int                   g_volume = 60;                          // alert vo
 static int                   g_tickVol = 20;
 static int                   g_chimeVol = 30;
 static bool                  g_muted  = false;                       // mute alert pings
+// Night mode (Settings > Display > Night, /night): a daily window, off by default. While it
+// is active the panel is at half the owner's brightness and automatic sounds are silent;
+// see night_mode.h. g_nightActive is what the clock last said; night_update() moves it.
+static bool                  g_nightOn   = false;
+static int                   g_nightFrom = NIGHT_FROM_DEFAULT;
+static int                   g_nightTo   = NIGHT_TO_DEFAULT;
+static bool                  g_nightActive = false;
 static int                   g_chimeIdx = 0;                         // selected chime (Settings/NVS)
 static bool                  g_soundRadar = false;                   // on-device: radar pings on/off
 static bool                  g_soundChime = false;                   // on-device: top-of-hour clock chime
@@ -735,6 +743,9 @@ static void loadSettings() {
     audio_set_tick_level(g_tickVol);
     audio_set_chime_level(g_chimeVol);
     g_muted            = p.getBool("mute", false);
+    g_nightOn          = p.getBool("nightOn", false);
+    g_nightFrom        = constrain(p.getInt("nightFrom", NIGHT_FROM_DEFAULT), 0, 23);
+    g_nightTo          = constrain(p.getInt("nightTo", NIGHT_TO_DEFAULT), 0, 23);
     g_soundRadar       = p.getBool("sndRadar", false);
     g_soundChime       = p.getBool("sndChime", false);
     g_alertMode        = p.getInt("alertmode", 2);
@@ -888,10 +899,53 @@ static bool g_idle   = false;   // no touch for a while
 static bool g_updateBright = false;   // an update surface is up (update_ui)
 static void applyBrightness() {
     int b = g_brightnessDay;
+    if (g_nightActive) b = night_cap_brightness(b);              // night: half the owner's level
     if (g_idle  && BRIGHTNESS_IDLE  < b) b = BRIGHTNESS_IDLE;   // idle only dims down
     if (g_asleep) b = 0;                                         // face-down -> screen off
     if (g_updateBright) b = 255;                                 // an update outranks both
     display::setBrightness(b);
+}
+
+// Is it night, by the schedule and the wall clock? Only a clock that has really been set
+// counts: an Orb still waiting for NTP and its RTC thinks it is 1970 at midnight, and going
+// dark and silent on that guess would be acting on something it does not know.
+static bool night_should_be_active() {
+    if (!g_nightOn) return false;
+    struct tm ti;
+    if (!orb_local_time(&ti)) return false;
+    return night_window_active(ti.tm_hour, g_nightFrom, g_nightTo);
+}
+
+// Called from the loop every few seconds and whenever the schedule changes. Acts only on a
+// change, so the panel gets a brightness command twice a day rather than every pass. Night
+// is a separate flag from mute in audio.cpp, so the owner's own mute setting is never touched.
+static void night_update(bool force = false) {
+    const bool want = night_should_be_active();
+    if (want == g_nightActive && !force) return;
+    g_nightActive = want;
+    audio_set_night(want);
+    applyBrightness();
+    Serial.printf("[night] %s\n", want ? "on: half brightness, automatic sounds off" : "off");
+    diag::log("night %s", want ? "on" : "off");
+}
+
+// Shared with Settings (settings_view.cpp) and the /night web page.
+bool host_night_enabled() { return g_nightOn; }
+int  host_night_from()    { return g_nightFrom; }
+int  host_night_to()      { return g_nightTo; }
+bool host_night_active()  { return g_nightActive; }
+void host_set_night(bool on, int from, int to) {
+    g_nightOn   = on;
+    g_nightFrom = constrain(from, 0, 23);
+    g_nightTo   = constrain(to, 0, 23);
+    Preferences p;
+    if (p.begin("capsuleradar", false)) {
+        p.putBool("nightOn", g_nightOn);
+        p.putInt("nightFrom", g_nightFrom);
+        p.putInt("nightTo", g_nightTo);
+        p.end();
+    }
+    night_update(true);
 }
 
 // update_ui's hook (declared extern there). The transfer counts as activity too, so the
@@ -1214,7 +1268,9 @@ void host_factory_reset() {
 int host_get_brightness() { return g_brightnessDay; }
 void host_set_brightness(int v, bool save) {
     g_brightnessDay = constrain(v, 8, 255);
-    display::setBrightness((uint8_t)g_brightnessDay);   // immediate preview, bypasses idle clamp
+    // Immediate preview, bypasses the idle clamp, but at night shows the level night mode
+    // will actually use, so the slider does not flash the room at full brightness.
+    display::setBrightness((uint8_t)(g_nightActive ? night_cap_brightness(g_brightnessDay) : g_brightnessDay));
     if (save) {
         Preferences p;
         p.begin("capsuleradar", false);
@@ -2100,6 +2156,7 @@ static const char ROOT_TAIL[] PROGMEM =
 #if ORB_OTA_ENABLED
     "<a class=b href='/update'>Update the firmware over WiFi</a>"
 #endif
+    "<a class=b href='/night'>Night mode</a>"
     "<a class=b href='/health'>Health readout</a>"
     "</div>"
     "<small>Everything else is set on the Orb itself, with the knob, under Settings: location, "
@@ -2832,6 +2889,58 @@ static String json_escape_name(const char *s) {
 
 // The /wifi page: scan, pick (or type) a network, enter its password, join, and the
 // remembered networks with a way to forget one.
+// Night mode, the web half of Settings > Display > Night. Served from flash like the WiFi
+// page; the state and the change both go through gated routes below.
+static const char NIGHT_PAGE[] PROGMEM = R"HTML(<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Orb night mode</title><style>
+*{box-sizing:border-box}body{font:16px system-ui;margin:0;padding:22px 18px 60px;background:#101418;color:#e8edf2;max-width:520px}
+h1{font-size:20px;margin:0 0 4px}p{color:#98a2ad;line-height:1.5;margin:4px 0 14px}label{display:block;margin:12px 0 4px}
+select{font:16px system-ui;padding:8px 10px;border:1px solid #3a444f;border-radius:9px;background:#161c22;color:#fff}
+button{font:15px system-ui;padding:9px 14px;border:1px solid #3a444f;border-radius:9px;background:none;color:#c7ced6;cursor:pointer;margin-top:16px}
+#m{margin-top:12px}.ok{color:#7ddb8a}.bad{color:#ff8a6a}
+</style>
+<h1>Night mode</h1><p>Between these hours the screen runs at half brightness and the Orb makes no sound of its own: no alerts, ticks or chimes. An answer you ask the Assistant for still plays, quietly.</p>
+<label><input type=checkbox id=on> On</label>
+<label>From <select id=from></select></label><label>Until <select id=to></select></label>
+<button id=save>Save</button><div id=m></div>
+<script>
+const $=s=>document.querySelector(s),m=$('#m');
+for(const id of ['from','to'])for(let h=0;h<24;h++){const o=document.createElement('option');o.value=h;o.textContent=(h<10?'0':'')+h+':00';$('#'+id).append(o)}
+const show=d=>{$('#on').checked=d.on;$('#from').value=d.from;$('#to').value=d.to;m.textContent=d.on?(d.active?'Night mode is on now.':'Night mode is waiting for its hours.'):'Night mode is off.';m.className='ok'};
+fetch('/night/state').then(r=>r.json()).then(show);
+$('#save').onclick=async()=>{const r=await fetch('/night',{method:'POST',body:new URLSearchParams({on:$('#on').checked?1:0,from:$('#from').value,to:$('#to').value})});
+ if(!r.ok){m.textContent=await r.text();m.className='bad';return}show(await r.json())};
+</script>)HTML";
+
+static void send_night_state() {
+    char out[96];
+    snprintf(out, sizeof(out), "{\"on\":%s,\"from\":%d,\"to\":%d,\"active\":%s}",
+             g_nightOn ? "true" : "false", g_nightFrom, g_nightTo, g_nightActive ? "true" : "false");
+    g_web.send(200, "application/json", out);
+}
+
+// POST /night: on=0|1, from=0..23, to=0..23. Any left out keep their current value. An hour
+// that is not a whole number in range is refused rather than clamped into something nobody
+// asked for.
+static void handleNightSet() {
+    auto hour = [](const char *name, int cur, bool *bad) -> int {
+        if (!g_web.hasArg(name)) return cur;
+        const String v = g_web.arg(name);
+        if (v.length() < 1 || v.length() > 2) { *bad = true; return cur; }
+        for (size_t i = 0; i < v.length(); ++i) if (v[i] < '0' || v[i] > '9') { *bad = true; return cur; }
+        const int h = v.toInt();
+        if (h > 23) { *bad = true; return cur; }
+        return h;
+    };
+    bool bad = false;
+    const int from = hour("from", g_nightFrom, &bad);
+    const int to   = hour("to",   g_nightTo,   &bad);
+    if (bad) { g_web.send(400, "text/plain", "from and to are hours, 0 to 23"); return; }
+    const bool on = g_web.hasArg("on") ? g_web.arg("on").toInt() != 0 : g_nightOn;
+    host_set_night(on, from, to);
+    send_night_state();
+}
+
 static const char WIFI_PAGE[] PROGMEM = R"HTML(<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Orb WiFi</title><style>
 *{box-sizing:border-box}body{font:16px system-ui;margin:0;padding:22px 18px 60px;background:#101418;color:#e8edf2;max-width:520px}
@@ -3476,6 +3585,7 @@ void setup() {
         audio_set_volume(g_volume);
         audio_set_muted(g_muted);
     }
+    night_update(true);             // usually "off" here: the clock may not be set yet; loop() follows it
     assistant::begin();             // the wake-word listener (needs the always-on mic from audio_begin)
 
     // --- Radar UI ----------------------------------------------------------
@@ -4233,6 +4343,9 @@ void setup() {
         else if (r == 2) g_web.send(409, "text/plain", "That is the network the Orb is on. Join another one first.");
         else             g_web.send(404, "text/plain", "Not a network this Orb remembers.");
     }));
+    g_web.on("/night", HTTP_GET, gatedPage([]{ g_web.send_P(200, "text/html", NIGHT_PAGE); }));
+    g_web.on("/night", HTTP_POST, gated(handleNightSet));
+    g_web.on("/night/state", HTTP_GET, gated(send_night_state));
     g_web.on("/bright", gated(handleBright));
     g_web.on("/vol", gated(handleVol));
     g_web.on("/alerts", gated(handleAlerts));
@@ -4314,6 +4427,10 @@ void loop() {
     // own. Returns immediately unless the wind screen is up.
     wind_notice::animate();
     update_hold_warning();          // countdown while the button is held (see build_hold_warning)
+    {   // night mode follows the clock; a few seconds' lag at the hour is nobody's problem
+        static uint32_t s_nightCheck = 0;
+        if (millis() - s_nightCheck > 5000UL) { s_nightCheck = millis(); night_update(); }
+    }
     if (knob::takeLongPress()) {    // held ~8 s -> manual recovery reboot
         Serial.println("[main] knob long-press -> reboot");
         diag::log("knob long-press -> reboot (app %s)", app_shell::name());

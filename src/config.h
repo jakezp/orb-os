@@ -154,6 +154,11 @@ static const float RANGE_STEPS_KM[] = {10.0f, 20.0f, 30.0f, 50.0f, 100.0f};
                                                           // auto-locate (host_locate_current) and by the
                                                           // web config; this is just the out-of-box value.
 #define BRIGHTNESS_IDLE     25             // dimmed after no touch for IDLE_DIM_MS
+// Night mode (night_mode.h): default window, and the most a spoken answer may play at
+// while it is on. Off until the owner turns it on.
+#define NIGHT_FROM_DEFAULT  22             // hour it starts, local time
+#define NIGHT_TO_DEFAULT    7              // hour it ends
+#define NIGHT_VOICE_MAX_PCT 40             // spoken answers at night: at most 40% (of full level)
 #define IDLE_DIM_MS         3600000UL      // default: dim the screen after 1 hour idle (Settings > Display)
 // Waking a dimmed screen by moving it. The accelerometer is read every 50 ms and the sum
 // of the three axis deltas between reads is compared with this, in LSB at ±2 g (16384

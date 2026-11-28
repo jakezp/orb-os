@@ -20,6 +20,11 @@ uint32_t audio_stack_free_bytes();  // bytes of its stack never touched, for /ta
 bool audio_present();
 void audio_set_volume(int pct);     // 0..100 (software amplitude)
 void audio_set_muted(bool muted);
+// Night mode: every automatic sound silent, exactly like mute, and a spoken answer
+// (audio_play_pcm_mono with ignoreMute, the Assistant answering a question somebody asked)
+// capped at NIGHT_VOICE_MAX_PCT. Kept apart from mute so the clock never rewrites the
+// owner's own mute setting. Every playback path tests both here, in one place.
+void audio_set_night(bool night);
 void audio_play(AudioCue cue);      // non-blocking: signals the playback task
 // Play a caller-owned PCM buffer: 16 kHz, 16-bit, stereo interleaved, the same format the
 // built-in chimes are in. Non-blocking. The buffer must outlive the playback, which is why

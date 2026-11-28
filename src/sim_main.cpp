@@ -69,6 +69,13 @@ void host_set_brightness(int, bool) {}
 void host_update_bright(bool) {}       // the device forces full brightness under an update notice
 uint32_t host_get_idle_ms() { return 0; }
 void host_set_idle_ms(uint32_t) {}
+// Night mode: held in memory so the Settings rows can be stepped through in the simulator.
+static bool s_simNightOn = false; static int s_simNightFrom = 22, s_simNightTo = 7;
+bool host_night_enabled() { return s_simNightOn; }
+int  host_night_from()    { return s_simNightFrom; }
+int  host_night_to()      { return s_simNightTo; }
+bool host_night_active()  { return false; }
+void host_set_night(bool on, int from, int to) { s_simNightOn = on; s_simNightFrom = from; s_simNightTo = to; }
 void host_set_location(double lat, double lon) { sim_apply_home_location("", lat, lon); }
 
 namespace {
@@ -1200,6 +1207,32 @@ int main(int argc, char **argv) {
         printf("[selftest] Settings>Range: %.0f km -> %.0f km (expect a change, steps 10/20/30/50/100)\n",
                (double)before, (double)after);
         printf("[selftest] Settings>Range: %s\n", (before != after) ? "PASS" : "FAIL (range did not move)");
+
+        // Settings > Display > Night: one push on each row does one thing. Night is row 1,
+        // its start hour row 2 and its end hour row 3 (DSP_NIGHT/NFROM/NTO). Driven through
+        // Settings' own onTurn/onPress rather than the virtual knob, so the rock and jig
+        // detectors in front of it cannot change what is being tested.
+        {
+            app_shell::setCaptured(false);
+            if (app_shell::browsing()) press();
+            settle();
+            app_shell::selectApp(app_shell::APP_SETTINGS); pump();
+            settingsview::onEnter(); pump();
+            for (int i = 0; i < 15; ++i) settingsview::onTurn(-1);   // clamp on Display
+            settingsview::onPress(); pump();                          // open Display (row 0)
+            const bool on0 = host_night_enabled();
+            const int  f0 = host_night_from(), t0 = host_night_to();
+            settingsview::onTurn(+1); settingsview::onPress();        // Night: toggle
+            settingsview::onTurn(+1); settingsview::onPress();        // From: +1 h
+            settingsview::onTurn(+1); settingsview::onPress();        // Until: +1 h
+            pump();
+            const bool ok = host_night_enabled() != on0 && host_night_from() == (f0 + 1) % 24
+                         && host_night_to() == (t0 + 1) % 24;
+            printf("[selftest] Settings>Display>Night: on %d->%d from %d->%d until %d->%d: %s\n",
+                   on0, host_night_enabled(), f0, host_night_from(), t0, host_night_to(), ok ? "PASS" : "FAIL");
+            host_set_night(on0, f0, t0);
+            app_shell::setCaptured(false);
+        }
 
         // Settings > Theme: one push opens the picker and ONLY opens it. Zion, 2026-09-16,
         // on a freshly synced Orb: "went to theme, there was nothing, it immediately said
