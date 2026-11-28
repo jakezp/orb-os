@@ -49,6 +49,7 @@
 #include "knob.h"                    // rotary encoder on the 8-pin header
 #include "touch_input.h"             // touchscreen gestures, routed as knob input
 #include "web_auth.h"                // who may change this Orb over WiFi
+#include "dave_link.h"               // pairing and signed requests to Dave on the home Mac
 #include "app_shell.h"               // "channel changer": knob flips between apps
 #include "input_router.h"            // shared knob->app_shell routing (device + sim)
 #include "diag_log.h"                // RTC-memory event ring buffer, survives a reboot
@@ -2903,6 +2904,7 @@ void setup() {
 
     knob::begin();     // rotary encoder on GPIO16/17/18
     touch_input::begin();   // CST9217: tap / swipe / drag, mapped onto the knob
+    dave_link::begin();     // loads any pairing from NVS; starts its worker on core 0
 
     // --- App shell: the knob flips between full-screen apps ------------------
     // Clock goes first (app index 0, the boot app) on purpose: it's the only app that
@@ -3447,6 +3449,59 @@ void setup() {
         }
         g_web.send(200, "text/plain", out + "\n");
     });
+    // Dave (the home Mac's assistant): status and the protocol self-test are read-only; pairing,
+    // ping, forgetting and the microphone test need a web session.
+    g_web.on("/dave", HTTP_GET, []{
+        static const char *names[] = { "unpaired", "finding", "waiting", "paired", "failed" };
+        char b[400];
+        snprintf(b, sizeof(b), "{\"state\":\"%s\",\"paired\":%s,\"code\":\"%s\",\"host\":\"%s\",\"error\":\"%s\",\"ping\":\"%s\"}",
+                 names[(int)dave_link::state()], dave_link::paired() ? "true" : "false", dave_link::code(),
+                 dave_link::host(), dave_link::lastError(), dave_link::lastPing());
+        g_web.send(200, "application/json", b);
+    });
+    g_web.on("/dave/selftest", HTTP_GET, []{
+        char b[400];
+        dave_link::selfTest(b, sizeof(b));
+        g_web.send(200, "text/plain", b);
+    });
+    g_web.on("/dave/pair", HTTP_POST, []{ if (!web_auth::require(g_web)) return;
+        const String name = g_web.hasArg("name") ? g_web.arg("name") : String("Orb");
+        g_web.send(dave_link::startPairing(name.c_str()) ? 202 : 409, "text/plain", "");
+    });
+    g_web.on("/dave/host", HTTP_POST, []{ if (!web_auth::require(g_web)) return;
+        g_web.send(dave_link::setHost(g_web.arg("addr").c_str()) ? 200 : 400, "text/plain", dave_link::host());
+    });
+    g_web.on("/dave/ping", HTTP_POST, []{ if (!web_auth::require(g_web)) return;
+        g_web.send(dave_link::ping() ? 202 : 409, "text/plain", "");
+    });
+    g_web.on("/dave/forget", HTTP_POST, []{ if (!web_auth::require(g_web)) return;
+        dave_link::forget();
+        g_web.send(200, "text/plain", "forgotten");
+    });
+    // Records the room for ?ms= (default 3000, at most 10000) and returns a 16 kHz mono WAV, with
+    // the level in X-Mic-RMS / X-Mic-Peak. For bringing up the ES7210; blocks the loop meanwhile.
+    g_web.on("/mic/test", HTTP_GET, []{ if (!web_auth::require(g_web)) return;
+        const int ms = constrain(g_web.hasArg("ms") ? g_web.arg("ms").toInt() : 3000, 200, 10000);
+        const int want = 16 * ms;
+        int16_t *pcm = (int16_t *)heap_caps_malloc((size_t)want * 2 + 44, MALLOC_CAP_SPIRAM);
+        if (!pcm) { g_web.send(500, "text/plain", "no memory"); return; }
+        if (!audio_mic_enable(true)) { heap_caps_free(pcm); g_web.send(500, "text/plain", "mic did not start"); return; }
+        int16_t *samples = pcm + 22;                      // room for the 44-byte WAV header
+        int got = 0;
+        const uint32_t until = millis() + ms + 1500;
+        while (got < want && millis() < until) got += audio_mic_read(samples + got, want - got > 512 ? 512 : want - got, 200);
+        audio_mic_enable(false);
+        double sum = 0; int peak = 0;
+        for (int i = 0; i < got; ++i) { sum += (double)samples[i] * samples[i]; peak = max(peak, abs((int)samples[i])); }
+        uint8_t *h = (uint8_t *)pcm;
+        auto le = [&](int off, uint32_t v, int n) { for (int i = 0; i < n; ++i) h[off + i] = (v >> (8 * i)) & 0xff; };
+        memcpy(h, "RIFF", 4); le(4, 36 + got * 2, 4); memcpy(h + 8, "WAVEfmt ", 8); le(16, 16, 4); le(20, 1, 2); le(22, 1, 2);
+        le(24, 16000, 4); le(28, 32000, 4); le(32, 2, 2); le(34, 16, 2); memcpy(h + 36, "data", 4); le(40, got * 2, 4);
+        g_web.sendHeader("X-Mic-RMS", String((int)sqrt(got ? sum / got : 0)));
+        g_web.sendHeader("X-Mic-Peak", String(peak));
+        g_web.send_P(200, "audio/wav", (const char *)pcm, 44 + got * 2);
+        heap_caps_free(pcm);
+    });
     g_web.on("/touch", []{   // touch controller + gesture counters (touch_input)
         char buf[384];
         touch_input::describe(buf, sizeof(buf));
@@ -3780,6 +3835,7 @@ void loop() {
     // two integers unless the answer has actually changed.
     wind_notice::tick();
     web_auth::tick();               // the on-screen access code expires
+    dave_link::tick();              // the pairing code on screen while Dave waits for approval
     // And step the crank toward the knob, on the loop's clock rather than on a timer of its
     // own. Returns immediately unless the wind screen is up.
     wind_notice::animate();

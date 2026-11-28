@@ -1,0 +1,57 @@
+#pragma once
+// The Orb's side of the Dave protocol. Device only.
+//
+// Dave is a Mac app on the home network that answers questions through the owner's own AI
+// subscriptions. This module finds it (Bonjour, _davefamily._tcp), pairs with it, and signs
+// every request. The wire format is described at the top of OrbProtocol.swift in the Dave
+// repository, and the two must change together:
+//
+//   pairing   X25519 between a fresh Orb key and Dave's, then HKDF-SHA256 to a 32-byte key K
+//             and a four-digit code. Both screens show the code; the owner approves on the Mac
+//             only if they match, which is what stops a machine in the middle.
+//   requests  HMAC-SHA256(K) over method, target, a strictly increasing counter, the time and
+//             a hash of the body. Replies come back signed the same way and are checked.
+//
+// K, the device id and the counter live in NVS. The counter is reserved in blocks so it never
+// repeats across a reboot without writing flash on every request.
+//
+// Threads: request() and the pairing job do network I/O and block, so they run on the worker
+// task this module owns (core 0) or on another core-0 task. tick() is for loop() (core 1): it
+// shows and hides the pairing code on screen.
+#include <stddef.h>
+#include <stdint.h>
+
+namespace dave_link {
+    enum class State : uint8_t { Unpaired, Finding, Waiting, Paired, Failed };
+
+    void begin();
+    void tick();                       // loop(): the on-screen code during pairing
+
+    State       state();
+    bool        paired();
+    const char *code();                // the four digits, while Waiting
+    const char *lastError();           // plain words, for the screen or /dave
+    const char *host();                // "192.168.1.139:8790", once known
+
+    // Start pairing in the background: find Dave, exchange keys, show the code, wait for the
+    // owner's approval (five minutes at most). False if a job is already running.
+    bool startPairing(const char *deviceName);
+    void forget();                     // drop the pairing (and its key) from NVS
+    // Where Dave is, when Bonjour cannot see it (a different subnet). "192.168.1.139:8790".
+    bool setHost(const char *hostPort);
+
+    // One signed request. Blocks, so never from loop(). Returns the HTTP status, or a negative
+    // value when nothing usable came back (no Dave, bad signature, out of memory). On success
+    // *out is a PSRAM buffer the caller frees with dave_link::release(); it may be null when
+    // the body is empty.
+    int  request(const char *method, const char *target, const uint8_t *body, size_t len,
+                 const char *contentType, uint8_t **out, size_t *outLen, uint32_t timeoutMs);
+    void release(uint8_t *buf);
+
+    // Queue a signed ping on the worker task; the result lands in lastError() / state().
+    bool ping();
+    const char *lastPing();
+
+    // Recompute fixed vectors from Dave's CryptoKit and compare. Fills `report`; true if all match.
+    bool selfTest(char *report, size_t cap);
+}
