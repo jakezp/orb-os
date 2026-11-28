@@ -48,6 +48,7 @@
 #include "audio.h"                   // ES8311 alert pings
 #include "knob.h"                    // rotary encoder on the 8-pin header
 #include "touch_input.h"             // touchscreen gestures, routed as knob input
+#include "web_auth.h"                // who may change this Orb over WiFi
 #include "app_shell.h"               // "channel changer": knob flips between apps
 #include "input_router.h"            // shared knob->app_shell routing (device + sim)
 #include "diag_log.h"                // RTC-memory event ring buffer, survives a reboot
@@ -1680,6 +1681,10 @@ static void serial_wifi_join_tick() {
 
 // ----------------------------- configuration web --------------------------------
 static WebServer g_web(80);
+// Routes that change something go through these, so the check lives in one place and a new
+// route registered with a bare handler is the visible exception rather than the silent rule.
+static std::function<void()> gated(void (*h)())     { return [h]{ if (web_auth::require(g_web)) h(); }; }
+static std::function<void()> gatedPage(void (*h)()) { return [h]{ if (web_auth::require(g_web, true)) h(); }; }
 
 // The Orb's own front page at http://theorb.local/. What a person should find here: what
 // this Orb is running and wearing, and the two things the browser can do for it that the
@@ -2307,6 +2312,7 @@ static void handleUpdatePage() {
 }
 
 static void handleUpdateUpload() {
+    if (!web_auth::authorized(g_web)) return;   // nothing reaches the flash without a session
     HTTPUpload &up = g_web.upload();
     if (up.status == UPLOAD_FILE_START) {
         Serial.printf("[update] start: %s\n", up.filename.c_str());
@@ -2333,6 +2339,7 @@ static void handleUpdateUpload() {
 // (core 0) never touches SD.
 static File   g_sdUpFile;
 static bool   g_sdUpOk = false;
+static bool   g_sdUpDenied = false;
 static String g_sdUpPath;
 
 // Confined to /themes/. A malformed or hostile request must not be able to scribble
@@ -2456,6 +2463,8 @@ static void handleSdPutUpload() {
     if (up.status == UPLOAD_FILE_START) {
         g_sdUpOk = false;
         g_sdUpPath = g_web.arg("path");
+        g_sdUpDenied = !web_auth::authorized(g_web);
+        if (g_sdUpDenied) { Serial.println("[sdput] refused: no web session"); return; }
         if (!sdcard::mounted()) { Serial.println("[sdput] no card mounted"); return; }
         if (!sd_put_path_ok(g_sdUpPath)) { Serial.printf("[sdput] rejected path '%s'\n", g_sdUpPath.c_str()); return; }
         // Create every missing level, not just the last one. SD.mkdir() does not create
@@ -2495,6 +2504,7 @@ static void handleSdPutUpload() {
 }
 
 static void handleSdPutDone() {
+    if (g_sdUpDenied) { g_sdUpDenied = false; web_auth::require(g_web); return; }
     g_web.send(g_sdUpOk ? 200 : 500, "text/plain", g_sdUpOk ? "ok" : "failed");
 }
 
@@ -3264,7 +3274,7 @@ void setup() {
     //
     // POST, not GET: it erases every baked asset on the device and takes a minute of
     // decoding, so a link preview or a crawler must not be able to set it off.
-    g_web.on("/rebake", HTTP_POST, []{
+    g_web.on("/rebake", HTTP_POST, []{ if (!web_auth::require(g_web)) return;
         Serial.println("[theme_art] /rebake: requested; will run at the next boot");
         {   // Remembered, not done now. See the note in loop().
             Preferences p;
@@ -3327,7 +3337,7 @@ void setup() {
     // driver mounted but does not understand, and those need different fixes. This
     // reports the mount, lists the root, then creates, writes, reads back and removes a
     // scratch file and directory, printing errno at each step.
-    g_web.on("/sdinfo", []{
+    g_web.on("/sdinfo", []{ if (!web_auth::require(g_web)) return;
         g_web.setContentLength(CONTENT_LENGTH_UNKNOWN);
         g_web.send(200, "text/plain", "");
         char line[192];
@@ -3442,7 +3452,7 @@ void setup() {
         touch_input::describe(buf, sizeof(buf));
         g_web.send(200, "text/plain", buf);
     });
-    g_web.on("/reboot", []{
+    g_web.on("/reboot", []{ if (!web_auth::require(g_web)) return;
         g_web.send(200, "text/plain", "rebooting");
         update_ui::rebooting();     // no-op unless the update overlay is up
         g_rebootAtMs = millis() + 400;
@@ -3453,7 +3463,7 @@ void setup() {
     // theme's artwork wearing the new theme's compiled fonts. Settings > Design was the
     // only way to actually select one, which is a menu dive for something the push
     // already knows. theme_select::set() persists to NVS and reboots by itself.
-    g_web.on("/theme", []{
+    g_web.on("/theme", []{ if (!web_auth::require(g_web)) return;
         const String slug = g_web.arg("slug");
         if (!slug.length()) { g_web.send(400, "text/plain", "missing slug"); return; }
         // Only switch to a theme that is genuinely on the card; a typo would otherwise
@@ -3474,7 +3484,7 @@ void setup() {
     // Diagnostic: hide/show one radar layer live, so each layer's per-frame cost can be
     // priced by watching fps change instead of reflashing once per hypothesis. Nothing
     // persists it; a reboot or re-entering the app puts every layer back.
-    g_web.on("/rdbg", []{
+    g_web.on("/rdbg", []{ if (!web_auth::require(g_web)) return;
         if (g_web.hasArg("poll")) {
             g_pollOverrideMs = (uint32_t)g_web.arg("poll").toInt();
             Serial.printf("[adsb] poll interval override -> %lu ms\n", (unsigned long)g_pollOverrideMs);
@@ -3648,14 +3658,14 @@ void setup() {
     g_web.on("/sdput", HTTP_POST, handleSdPutDone, handleSdPutUpload);   // Launch Kit pushes theme files here
     // "I am done sending." Without it the install overlay has no way to tell the end of a
     // transfer from the death of one — see update_ui::installed().
-    g_web.on("/installed", HTTP_POST, []{
+    g_web.on("/installed", HTTP_POST, []{ if (!web_auth::require(g_web)) return;
         update_ui::installed(g_sdUpCount);
         g_sdUpCount = 0;
         g_web.send(200, "text/plain", "ok");
     });
     // The page that drives /sdput from a browser, so a theme can arrive over WiFi from any
     // device on the network rather than only down a USB cable from a Chromium desktop.
-    g_web.on("/install", []{ g_web.send_P(200, "text/html", INSTALL_PAGE); });
+    g_web.on("/install", []{ if (web_auth::require(g_web, true)) g_web.send_P(200, "text/html", INSTALL_PAGE); });
     // What is on the card, for the page above. The same answer the serial link gives, which
     // matters now that a cable is optional: Studio is served over HTTPS and can never call
     // this, so the device's own page is the only place the card's contents can be seen.
@@ -3679,7 +3689,7 @@ void setup() {
         out += "]}";
         g_web.send(200, "application/json", out);
     });
-    g_web.on("/themedel", HTTP_POST, []{
+    g_web.on("/themedel", HTTP_POST, []{ if (!web_auth::require(g_web)) return;
         const String slug = g_web.arg("slug");
         if (!slug.length()) { g_web.send(400, "text/plain", "missing slug"); return; }
         // removeInstalled refuses the theme being worn: every screen is drawing from that
@@ -3691,28 +3701,29 @@ void setup() {
         Serial.printf("[theme] deleted '%s' by request\n", slug.c_str());
         g_web.send(200, "text/plain", "ok");
     });
-    g_web.on("/", handleRoot);
-    g_web.on("/legacy", handleLegacyConfig);   // the old configuration form, unadvertised
-    g_web.on("/save", HTTP_POST, handleSave);
-    g_web.on("/wifi", HTTP_POST, handleWifi);
-    g_web.on("/bright", handleBright);
-    g_web.on("/vol", handleVol);
-    g_web.on("/alerts", handleAlerts);
-    g_web.on("/idle", handleIdle);
-    g_web.on("/sweep", handleSweep);
-    g_web.on("/airports", handleAirports);
-    g_web.on("/ground", handleGround);
-    g_web.on("/altmin", handleAltMin);
-    g_web.on("/milonly", handleMilOnly);
-    g_web.on("/trail", handleTrail);
-    g_web.on("/maxac", handleMaxAc);
-    g_web.on("/bigtext", handleBigText);
-    g_web.on("/rotate", handleRotate);
-    g_web.on("/units", handleUnits);
+    g_web.on("/", gatedPage(handleRoot));
+    g_web.on("/legacy", gatedPage(handleLegacyConfig));   // the old configuration form, unadvertised
+    g_web.on("/save", HTTP_POST, gated(handleSave));
+    g_web.on("/wifi", HTTP_POST, gated(handleWifi));
+    g_web.on("/bright", gated(handleBright));
+    g_web.on("/vol", gated(handleVol));
+    g_web.on("/alerts", gated(handleAlerts));
+    g_web.on("/idle", gated(handleIdle));
+    g_web.on("/sweep", gated(handleSweep));
+    g_web.on("/airports", gated(handleAirports));
+    g_web.on("/ground", gated(handleGround));
+    g_web.on("/altmin", gated(handleAltMin));
+    g_web.on("/milonly", gated(handleMilOnly));
+    g_web.on("/trail", gated(handleTrail));
+    g_web.on("/maxac", gated(handleMaxAc));
+    g_web.on("/bigtext", gated(handleBigText));
+    g_web.on("/rotate", gated(handleRotate));
+    g_web.on("/units", gated(handleUnits));
 #if ORB_OTA_ENABLED
-    g_web.on("/update", HTTP_GET, handleUpdatePage);
+    g_web.on("/update", HTTP_GET, gatedPage(handleUpdatePage));
     g_web.on("/update", HTTP_POST,
         []() {
+            if (!web_auth::require(g_web)) return;
             const bool ok = !Update.hasError();
             g_web.send(200, "text/plain", ok ? "OK" : "FAIL");
             delay(800);
@@ -3720,6 +3731,7 @@ void setup() {
         },
         handleUpdateUpload);
 #endif
+    web_auth::begin(g_web);   // /auth, /auth/code, /auth/login; collects the session headers
     g_web.begin();
 
     // Everything is up. Noted for the log only: the "Ready, turn the knob" card that used
@@ -3767,6 +3779,7 @@ void loop() {
     // by the time the next detent arrives rather than one frame later. Cheap: it compares
     // two integers unless the answer has actually changed.
     wind_notice::tick();
+    web_auth::tick();               // the on-screen access code expires
     // And step the crank toward the knob, on the loop's clock rather than on a timer of its
     // own. Returns immediately unless the wind screen is up.
     wind_notice::animate();

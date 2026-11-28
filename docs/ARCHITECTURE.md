@@ -51,22 +51,26 @@ marked `hidden` and skipped when cycling. Current roster, in order:
 
 `Clock`, `Flight Tracker`, `Weather Radar`, `Intel`, `Surveillance`, `Settings`
 
-## Known gap: touch is still live
+## Touch (jakezp fork)
 
-`orb-ux-requirements.md` states that touch is disabled and never required for
-anything. **The firmware does not currently match that.**
+The CST9217 is polled from the main loop by `src/touch_input.cpp` and its gestures are routed
+through `input_router`, so a screen cannot tell a touch from the knob. No LVGL pointer indev is
+registered. Tap = push (on Flight Tracker, a tap on an aircraft opens its detail card, and the
+next tap closes it). A swipe up that starts in the bottom 80 px opens the app menu. On the
+menu and Settings, dragging is a turn. `/touch` shows raw frames and gesture counts. The
+CST9217 only answers a repeated-start read; with a STOP between address and read it returns
+garbage.
 
-- `src/display.cpp` (~line 288) registers the CST9217 as an LVGL pointer input device
-  on boot, whenever `touch_begin()` succeeds.
-- `src/ui.cpp` has real touch handlers: list-row buttons, the radar tile click and
-  press callbacks, the zoom button.
-- **List and Stats are reachable only by touch** (swipe right from Flight Tracker).
-  They have no knob-menu entry, by deliberate earlier design.
+## Web access (jakezp fork)
 
-So satisfying the knob-only requirement is not a one-line deletion. It needs a decision
-about List and Stats: either give them knob access (their own app entries, or a
-push-cycle inside Flight Tracker) or drop them. Until that is decided, this section is
-the accurate description of the build.
+The web server answers anyone on the network, so every route that changes something needs a
+session (`src/web_auth.cpp`). `/auth` asks the Orb to show a six-digit code on its screen;
+typing it in gives a 128-bit session token (cookie `orb_s`, or header `X-Orb-Session` for
+scripts), held in RAM only and dropped after 30 minutes idle or at reboot. Pages redirect to
+`/auth`; API calls get 401. Read-only routes (`/health`, `/themes.json`, `/diag`, `/touch`,
+`/i2cscan`, `/themefiles`, `/layercheck`, `/taskmem`) stay open. `tools/install_orb.py`
+installs a `.orb` over WiFi and asks for the code. Register new state-changing routes with
+`gated()` / `gatedPage()` in main.cpp.
 
 ## IMU
 
