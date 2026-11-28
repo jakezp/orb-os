@@ -32,7 +32,7 @@ const char *hint_for(assistant::Stage st) {
     case assistant::Stage::Pairing:   return "approve in Dave on the Mac";
     case assistant::Stage::Listening: return "push when you're done";
     case assistant::Stage::Thinking:  return "";
-    case assistant::Stage::Speaking:  return "push to stop";
+    case assistant::Stage::Speaking:  return "push to stop · turn for volume";
     default:                          return "push or tap to ask · turn to switch";
     }
 }

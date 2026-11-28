@@ -8,6 +8,9 @@
 #include "audio.h"
 #include "dave_link.h"
 
+int  host_get_volume();                     // main.cpp, the same volume Settings sets
+void host_set_volume(int v, bool save);
+
 namespace {
 
 using assistant::Stage;
@@ -29,6 +32,7 @@ volatile bool  s_stop = false;          // end the recording / stop speaking
 volatile bool  s_open = false;
 float          s_maxRms = 0;            // loudest 30 ms frame of the last recording, for the log
 bool           s_fresh = true;          // next question starts a new conversation
+volatile bool  s_volChanged = false;    // turned while speaking: saved once the answer ends
 Texts         *s_t = nullptr;            // PSRAM
 TaskHandle_t   s_task = nullptr;
 enum class Cmd : uint8_t { None, Listen, Ping };
@@ -217,6 +221,7 @@ void run_question() {
     while (audio_pcm_playing(voice) && !s_stop && s_open && millis() < until) vTaskDelay(pdMS_TO_TICKS(50));
     audio_release_pcm(voice);
     dave_link::release(voice);
+    if (s_volChanged) { s_volChanged = false; host_set_volume(host_get_volume(), true); }
     if (s_open) set_stage(Stage::Answered);
 }
 
@@ -294,6 +299,14 @@ void assistant::press() {
 }
 
 void assistant::turn(int dir) {
+    // While it talks, the knob is a volume knob, like a radio's.
+    if (s_stage == Stage::Speaking) {
+        const int v = host_get_volume() + (dir > 0 ? 5 : -5);
+        host_set_volume(v < 0 ? 0 : v > 100 ? 100 : v, false);
+        s_volChanged = true;
+        if (s_t) status("Volume %d%%", host_get_volume());
+        return;
+    }
     if (s_stage != Stage::Idle && s_stage != Stage::Answered && s_stage != Stage::Error) return;
     for (int k = 0; k < 3; ++k) {
         s_provider = (s_provider + (dir > 0 ? 1 : 2)) % 3;

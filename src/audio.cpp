@@ -246,7 +246,6 @@ static volatile bool s_pcmMono = false;
 static void play_pcm_mono(const uint8_t *data, size_t bytes) {
     if (!s_buf || !data || bytes < 2) return;
     const uint32_t myGen = s_gen;
-    const float g = (s_vol / 100.0f) * s_trimGain;
     const int16_t *src = (const int16_t *)data;
     const size_t total = bytes / 2;
     size_t i = 0;
@@ -254,6 +253,8 @@ static void play_pcm_mono(const uint8_t *data, size_t bytes) {
         if (s_gen != myGen) { i2s_zero_dma_buffer(I2S_PORT); return; }
         size_t chunk = total - i;
         if (chunk > WRITE_CHUNK / 2) chunk = WRITE_CHUNK / 2;
+        // Read per chunk, so turning the knob while it talks changes this answer, not the next.
+        const float g = (s_vol / 100.0f) * s_trimGain;
         for (size_t k = 0; k < chunk; ++k) s_buf[2 * k] = s_buf[2 * k + 1] = (int16_t)(src[i + k] * g);
         size_t bw;
         i2s_write(I2S_PORT, s_buf, chunk * 2 * sizeof(int16_t), &bw, portMAX_DELAY);
