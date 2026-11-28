@@ -2694,6 +2694,57 @@ static void handleAlerts() {   // what triggers the alert sound (live)
     g_web.send(200, "text/plain", "ok");
 }
 
+// The Pet, from the web. GET /pet is its state as JSON; /pet/set changes it:
+//   sound=0|1      the Pet sounds toggle (the same as Settings > Sound > Pet sounds)
+//   act=<name>     do what the knob would: warm red blue green treat play clean light evolve
+//                  stay goodbye letgo. Only an action the pet is offering right now is done,
+//                  so the web cannot skip a rule the knob has to follow.
+//   release=1      let the pet go (the screen plays the goodbye); newegg=1 starts over
+// Both gated: the pet's state is nobody else's business, and /pet/set changes it.
+static void handlePet() {
+    const pet::State &st = pet_store::state();
+    char b[640];
+    snprintf(b, sizeof(b),
+             "{\"name\":\"%s\",\"line\":%u,\"stage\":%d,\"rare\":%u,\"level\":%u,\"age_min\":%u,"
+             "\"food\":%u,\"joy\":%u,\"energy\":%u,\"clean\":%u,\"poops\":%u,\"weight\":%u,"
+             "\"sleeping\":%u,\"mistakes\":%u,\"bond\":%u,\"streak\":%u,\"best_streak\":%u,"
+             "\"generation\":%u,\"ending\":%u,\"wants_evolve\":%d,\"wants_farewell\":%d,"
+             "\"wants_to_leave\":%d,\"favourite_known\":%u,\"sound\":%d,\"shown\":%d,"
+             "\"clock_applied\":%d,\"saves_since_boot\":%u}",
+             pet::formName(st.line, st.stage), st.line, st.stage, st.rare, (unsigned)pet::level(st),
+             (unsigned)st.ageMinutes, st.fullness, st.joy, st.energy, st.hygiene, st.poops, st.weight,
+             st.sleeping, st.careMistakes, st.bond, st.streak, st.bestStreak, st.generation, st.ending,
+             pet::wantsEvolve(st), pet::wantsFarewell(st), pet::wantsToLeave(st), st.favKnown,
+             pet_store::soundOn(), petview::shown(), pet_store::clockKnown(), (unsigned)pet_store::saves());
+    g_web.send(200, "application/json", b);
+}
+
+static void handlePetSet() {
+    if (g_web.hasArg("sound")) pet_store::setSound(g_web.arg("sound").toInt() != 0);
+    if (g_web.hasArg("release") && g_web.arg("release").toInt() != 0) pet_store::release();
+    if (g_web.hasArg("newegg") && g_web.arg("newegg").toInt() != 0) pet_store::newEgg();
+    if (g_web.hasArg("act")) {
+        static const struct { const char *name; pet::Action a; } ACTS[] = {
+            { "warm", pet::ACT_WARM }, { "red", pet::ACT_BERRY_RED }, { "blue", pet::ACT_BERRY_BLUE },
+            { "green", pet::ACT_BERRY_GREEN }, { "treat", pet::ACT_TREAT }, { "play", pet::ACT_PLAY },
+            { "clean", pet::ACT_CLEAN }, { "light", pet::ACT_LIGHT }, { "evolve", pet::ACT_EVOLVE },
+            { "stay", pet::ACT_STAY }, { "goodbye", pet::ACT_GOODBYE }, { "letgo", pet::ACT_LETGO },
+        };
+        const String want = g_web.arg("act");
+        pet::Action offered[pet::ACT_COUNT];
+        const int n = pet::actions(pet_store::state(), offered, pet::ACT_COUNT);
+        for (const auto &e : ACTS) {
+            if (want != e.name) continue;
+            bool ok = false;
+            for (int i = 0; i < n; ++i) ok |= offered[i] == e.a;
+            if (!ok) { g_web.send(409, "text/plain", "not on offer now"); return; }
+            pet_store::act(e.a);
+            break;
+        }
+    }
+    handlePet();
+}
+
 static void handleIdle() {   // idle auto-dim timeout (seconds; 0 = never)
     if (g_web.hasArg("v")) {
         const long s = g_web.arg("v").toInt();
@@ -4510,6 +4561,8 @@ void setup() {
     g_web.on("/bright", gated(handleBright));
     g_web.on("/vol", gated(handleVol));
     g_web.on("/alerts", gated(handleAlerts));
+    g_web.on("/pet", HTTP_GET, gated(handlePet));          // the pet, as JSON
+    g_web.on("/pet/set", gated(handlePetSet));             // sound / act / release / newegg
     g_web.on("/idle", gated(handleIdle));
     g_web.on("/sweep", gated(handleSweep));
     g_web.on("/airports", gated(handleAirports));
