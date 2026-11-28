@@ -192,6 +192,15 @@ have to be checked on the device.
 
 - **NVS (`Preferences`)**: WiFi credentials, home lat/lon, range, units, mute, active
   theme slug. Survives power loss and firmware updates.
+- **WiFi memory**: besides the driver's one stored network, the last `WIFI_KNOWN_MAX` (3)
+  networks the Orb actually associated with, newest first, as `wifiK<i>s` / `wifiK<i>p` in
+  `capsuleradar`. One writer, `wifi_known_remember()` in main.cpp, which refuses unless the
+  link is up on that network; fed by the shared commit (knob, cable, `/wifi`) and by the
+  network task's link-up hook (portal, driver reconnect, roam). With no link the network
+  task scans and joins the newest remembered network in range: at once after a failed
+  boot connect, after `WIFI_ROAM_AFTER_DROP_MS` following a drop, then at most every
+  `WIFI_ROAM_EVERY_MS`. `/wifi` lists the names and can forget one (gated); `?orb wifi`
+  lists them too. Never the passwords.
 - **microSD**: plain SPI (not SD_MMC), 20 MHz. MOSI 1, SCK 2, MISO 3, CS 41. No
   card-detect line is wired. Mounted early in `setup()`, before the display starts, so
   SD-hosted splash art is not a boot-ordering problem. Holds theme folders,

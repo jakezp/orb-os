@@ -203,6 +203,13 @@ static const float RANGE_STEPS_KM[] = {10.0f, 20.0f, 30.0f, 50.0f, 100.0f};
 // at all nine call sites, which would be a large diff to say one small thing.
 #define ADSB_USER_AGENT     ORB_USER_AGENT
 #define ADSB_HTTPS_INSECURE 1               // 1 = setInsecure() (hobby). 0 = verify with SDK root CA bundle.
+// WiFi memory: how many networks the Orb keeps (NVS keys wifiK<i>s / wifiK<i>p, newest
+// first), and when the network task stops retrying the current one and scans for another.
+// At boot the first round already follows a failed 12 s autoConnect, so it roams at once;
+// after a drop it gives the router a minute to come back first.
+#define WIFI_KNOWN_MAX          3
+#define WIFI_ROAM_AFTER_DROP_MS 60000UL    // a link that was up this boot: wait this long before roaming
+#define WIFI_ROAM_EVERY_MS      60000UL    // then scan for a known network at most this often
 // TCP connection/read budgets; the TLS handshake has a separate 10 s limit.
 #define ADSB_CONNECT_MS     5000
 #define ADSB_READ_MS        20000

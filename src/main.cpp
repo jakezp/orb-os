@@ -264,6 +264,8 @@ static void applyPolledAircraft(std::vector<Aircraft> &fresh, uint32_t nowMs) {
 }
 
 // ---- networking task (core 0): fetch + parse, never touches the display ----
+static bool wifi_roam_to_known();     // below, with the other WiFi credential code
+static void wifi_link_up();
 static void adsb_task(void*) {
     std::vector<Aircraft> fresh;
     bool wasConnected = false;
@@ -282,6 +284,12 @@ static void adsb_task(void*) {
     // refusing the request, which no restart was ever going to change.
     bool feedEverOk = false;
     bool wasRadarActive = false;
+    // WiFi memory (see wifi_roam_to_known): when the link went, whether it was ever up this
+    // boot, and when the last roam scan ran.
+    uint32_t wifiDownSince = millis();
+    bool     wifiEverUp = false;
+    uint32_t lastRoamAt = 0;
+    bool     roamedOnce = false;
     for (;;) {
         const bool conn = (WiFi.status() == WL_CONNECTED);
         // Whether the theme has a Flight Tracker at all. A theme that hides it entirely has
@@ -312,6 +320,7 @@ static void adsb_task(void*) {
         if (!conn && wasConnected) {
             Serial.println("[wifi] connection LOST");
             diag::log("wifi lost");
+            wifiDownSince = millis();
         }
         // The scan's hold is over: the SDK's own auto-reconnect goes back on, then the slow
         // retry below carries on as before.
@@ -323,8 +332,24 @@ static void adsb_task(void*) {
             static uint32_t s_wifiRetryAt = 0;
             if (millis() - s_wifiRetryAt > 20000UL) {
                 s_wifiRetryAt = millis();
-                Serial.println("[wifi] disconnected — reconnecting");
-                WiFi.reconnect();
+                // Past the grace period, and not more often than WIFI_ROAM_EVERY_MS: scan for
+                // any remembered network in range and go to it. Not while the setup portal is
+                // up (it owns the radio). Otherwise, and when nothing known is in range, the
+                // driver's own reconnect to whatever it was last given.
+                const uint32_t grace = wifiEverUp ? WIFI_ROAM_AFTER_DROP_MS : 0;
+                const bool roamDue = millis() - wifiDownSince >= grace &&
+                                     (!roamedOnce || millis() - lastRoamAt >= WIFI_ROAM_EVERY_MS) &&
+                                     !g_wm.getConfigPortalActive();
+                bool roamed = false;
+                if (roamDue) {
+                    roamedOnce = true;
+                    lastRoamAt = millis();
+                    roamed = wifi_roam_to_known();
+                }
+                if (!roamed) {
+                    Serial.println("[wifi] disconnected — reconnecting");
+                    WiFi.reconnect();
+                }
             }
         }
         if (conn && !wasConnected) {
@@ -332,6 +357,9 @@ static void adsb_task(void*) {
             // and makes RSSI bounce (feed goes stale -> amber bars) even sitting next to the router.
             WiFi.setSleep(false);
             Serial.printf("[adsb] WiFi up, IP %s\n", WiFi.localIP().toString().c_str());
+            wifiEverUp = true;
+            roamedOnce = false;     // a later outage gets its grace period, then roams at once
+            wifi_link_up();         // remember this network (and commit it, if a roam found it)
             diag::log("wifi up %s", WiFi.localIP().toString().c_str());
             configTzTime(g_tz.c_str(), "pool.ntp.org", "time.nist.gov");  // local time (web-configurable TZ)
             Serial.println("[web] config: http://" ORB_MDNS_ADDR "/  (or the IP above)");
@@ -1630,6 +1658,234 @@ void host_wifi_saved_ssid(char *out, size_t n) {
 void host_wifi_restore_saved() { wifi_restore_credentials(); }
 void host_wifi_forget_backup() { wifi_clear_backup(); }
 
+// ----------------------------- the networks this Orb has joined -------------------------
+//
+// The driver remembers ONE network, so an Orb carried between home and work forgot one to
+// learn the other. This keeps the last WIFI_KNOWN_MAX networks it actually got onto, newest
+// first, de-duplicated by name, in our own namespace (idea and key names from Techtobi83/
+// orb-os 2.23.0, so a list written by that fork reads here unchanged):
+//
+//     capsuleradar / wifiK0s, wifiK0p   newest    (SSID up to 32, password up to 64)
+//                    wifiK1s, wifiK1p
+//                    wifiK2s, wifiK2p   oldest; a fourth network pushes this one out
+//
+// ONE writer, wifi_known_remember(), and it refuses unless the station is associated with
+// that very network right now (CLAUDE.md rule 6: the shared path enforces "only after a real
+// association", not a comment beside one caller). Two callers feed it: the shared commit,
+// host_wifi_commit_credentials(), which the knob, the cable and the /wifi page all go
+// through, and wifi_link_up() in the network task, which catches the links nobody committed
+// (the setup portal, the driver's own reconnect, a roam). A mistyped password never gets a
+// link, so it can never be remembered. Same storage rule as the backup above: the password
+// already sits in plain form in the driver's namespace on this flash, and it is never logged,
+// printed, or sent anywhere; the web page and the serial link get names only.
+//
+// Read and written from both cores (network task, web handlers, Settings), so every access
+// takes s_knownMtx. Buffers are on the caller's stack (about 600 bytes at the deepest), none
+// held in internal RAM between calls.
+static SemaphoreHandle_t s_knownMtx = nullptr;   // created in setup() before any task runs
+struct KnownLock {
+    KnownLock()  { if (s_knownMtx) xSemaphoreTake(s_knownMtx, portMAX_DELAY); }
+    ~KnownLock() { if (s_knownMtx) xSemaphoreGive(s_knownMtx); }
+};
+static void known_keys(int i, char *ks, char *kp) {   // both buffers >= 8
+    snprintf(ks, 8, "wifiK%ds", i);
+    snprintf(kp, 8, "wifiK%dp", i);
+}
+
+static int wifi_known_load_locked(char ssid[][33], char pass[][65]) {
+    Preferences p;
+    if (!p.begin("capsuleradar", true)) return 0;
+    int n = 0;
+    for (int i = 0; i < WIFI_KNOWN_MAX; ++i) {
+        char ks[8], kp[8];
+        known_keys(i, ks, kp);
+        const String s = p.getString(ks, "");
+        if (s.isEmpty() || s.length() > 32) continue;
+        snprintf(ssid[n], 33, "%s", s.c_str());
+        if (pass) snprintf(pass[n], 65, "%s", p.getString(kp, "").c_str());
+        ++n;
+    }
+    p.end();
+    return n;
+}
+
+static void wifi_known_store_locked(char ssid[][33], char pass[][65], int n) {
+    Preferences p;
+    if (!p.begin("capsuleradar", false)) return;
+    for (int i = 0; i < WIFI_KNOWN_MAX; ++i) {
+        char ks[8], kp[8];
+        known_keys(i, ks, kp);
+        if (i < n) { p.putString(ks, ssid[i]); p.putString(kp, pass[i]); }
+        else if (p.isKey(ks)) { p.remove(ks); p.remove(kp); }
+    }
+    p.end();
+}
+
+// The one writer. Move (or add) this network to the front. Writes nothing when it is already
+// at the front with the same password, which is every reconnect to the usual network, so a
+// router that restarts every night costs no flash wear.
+static bool wifi_known_remember(const char *ssid, const char *pass) {
+    if (!ssid || !ssid[0] || strlen(ssid) > 32) return false;
+    if (!pass) pass = "";
+    if (strlen(pass) > 64) return false;
+    if (WiFi.status() != WL_CONNECTED || WiFi.SSID() != ssid) {
+        Serial.printf("[wifi] not remembering '%s': not associated with it\n", ssid);
+        return false;
+    }
+    KnownLock lock;
+    char s[WIFI_KNOWN_MAX][33], pw[WIFI_KNOWN_MAX][65];
+    int n = wifi_known_load_locked(s, pw);
+    const bool changed = !(n > 0 && !strcmp(s[0], ssid) && !strcmp(pw[0], pass));
+    if (changed) {
+        // In place, to keep this off the network task's stack: find it (or take the last slot,
+        // which drops the oldest when the list is full), slide everything above it down one,
+        // and put it at the front.
+        int at = 0;
+        while (at < n && strcmp(s[at], ssid)) ++at;
+        if (at == n) { if (n < WIFI_KNOWN_MAX) ++n; at = n - 1; }
+        for (int i = at; i > 0; --i) { memcpy(s[i], s[i - 1], 33); memcpy(pw[i], pw[i - 1], 65); }
+        snprintf(s[0], 33, "%s", ssid);
+        snprintf(pw[0], 65, "%s", pass);
+        wifi_known_store_locked(s, pw, n);
+        Serial.printf("[wifi] remembered '%s' (%d known)\n", ssid, n);
+    }
+    memset(pw, 0, sizeof(pw));
+    return changed;
+}
+
+// The names, newest first. Never the passwords.
+int host_wifi_known_names(char out[][33], int maxN) {
+    KnownLock lock;
+    char s[WIFI_KNOWN_MAX][33];
+    const int n = wifi_known_load_locked(s, nullptr);
+    int m = 0;
+    for (int i = 0; i < n && m < maxN; ++i) memcpy(out[m++], s[i], 33);
+    return m;
+}
+
+// 0 = forgotten, 1 = not one the Orb knows, 2 = it is the network the Orb is on right now.
+// The current one is refused rather than dropped: forgetting it would either do nothing (the
+// next link-up remembers it again) or cut off the very browser that asked. Join another first.
+int host_wifi_known_forget(const char *ssid) {
+    if (!ssid || !ssid[0]) return 1;
+    if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == ssid) return 2;
+    KnownLock lock;
+    char s[WIFI_KNOWN_MAX][33], pw[WIFI_KNOWN_MAX][65];
+    const int n = wifi_known_load_locked(s, pw);
+    int m = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!strcmp(s[i], ssid)) continue;
+        if (m != i) { memcpy(s[m], s[i], 33); memcpy(pw[m], pw[i], 65); }
+        ++m;
+    }
+    if (m != n) wifi_known_store_locked(s, pw, m);
+    memset(pw, 0, sizeof(pw));
+    if (m == n) return 1;
+    Serial.printf("[wifi] forgot '%s' by request (%d known)\n", ssid, m);
+    return 0;
+}
+
+// All of them, for the web WiFi reset. (Settings > Reset clears the whole namespace anyway.)
+static void wifi_known_clear() {
+    KnownLock lock;
+    wifi_known_store_locked(nullptr, nullptr, 0);
+}
+
+// Roaming state, network task only.
+static uint8_t s_roamTried = 0;          // bit k: known slot k was tried this outage and did not take
+static volatile bool s_roamCommitPending = false;   // cleared by a person's join (host_wifi_connect)
+static char    s_roamSsid[33] = "";      // the network the last roam began (a name, never a password)
+void host_wifi_commit_credentials(const char *ssid, const char *pass);   // below, the shared commit
+
+// The link is up (network task, on the transition). Remember the network it is up on, from the
+// driver's running config, which is what was actually used to get here. A link a roam brought
+// up is also committed to the driver, through the same commit every other join uses, so the
+// next boot tries it first.
+static void wifi_link_up() {
+    s_roamTried = 0;
+    wifi_config_t cur = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &cur) != ESP_OK || cur.sta.ssid[0] == '\0') return;
+    char ssid[33], pass[65];
+    snprintf(ssid, sizeof(ssid), "%.*s", 32, (const char *)cur.sta.ssid);       // 32 bytes, not always terminated
+    snprintf(pass, sizeof(pass), "%.*s", 64, (const char *)cur.sta.password);
+    memset(&cur, 0, sizeof(cur));
+    const bool roamed = s_roamCommitPending && !strcmp(ssid, s_roamSsid);
+    s_roamCommitPending = false;
+    if (roamed) {
+        host_wifi_commit_credentials(ssid, pass);   // remembers it too
+    } else {
+        wifi_known_remember(ssid, pass);
+    }
+    memset(pass, 0, sizeof(pass));
+}
+
+// No link: scan, and begin the first known network in range, newest first, skipping any this
+// outage has already tried. Returns false when nothing is known or nothing known is in range,
+// and the caller falls back to the driver's own reconnect. A blocking scan, on the network
+// task, which has nothing else to do while there is no network. Auto-reconnect is held off
+// around it, because a station that is "connecting" refuses to scan (see host_wifi_scan_start).
+// The begin is NOT persistent: the driver's stored network is only replaced once this one has
+// actually come up (wifi_link_up above).
+static bool wifi_roam_to_known() {
+    char s[WIFI_KNOWN_MAX][33], pw[WIFI_KNOWN_MAX][65];
+    int n;
+    { KnownLock lock; n = wifi_known_load_locked(s, pw); }
+    if (n == 0) return false;
+    const auto held = [] { return (int32_t)(millis() - g_wifiScanHoldUntil) < 0; };
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(false /*wifioff*/, false /*eraseap*/);
+    // Refused for a moment after the disconnect, while the driver winds down the attempt it was
+    // in the middle of. Up to about five seconds, then give up until the next round.
+    int found = WIFI_SCAN_FAILED;
+    for (int attempt = 0; attempt < 10 && found < 0 && !held(); ++attempt) {
+        delay(attempt == 0 ? 300 : 500);
+        found = WiFi.scanNetworks(false /*async*/, false /*hidden*/);
+    }
+    int32_t rssiOf[WIFI_KNOWN_MAX] = {};
+    bool inRange[WIFI_KNOWN_MAX] = {};
+    for (int i = 0; i < found; ++i) {
+        const String name = WiFi.SSID(i);
+        for (int k = 0; k < n; ++k) {
+            if (name != s[k]) continue;
+            if (!inRange[k] || WiFi.RSSI(i) > rssiOf[k]) rssiOf[k] = WiFi.RSSI(i);
+            inRange[k] = true;
+        }
+    }
+    if (found >= 0) WiFi.scanDelete();
+    WiFi.setAutoReconnect(true);
+    int pick = -1;
+    if (held()) {
+        // A person started a scan or a join while this one ran. Theirs wins; do not begin or
+        // reconnect over it.
+        pick = -2;
+    } else {
+        for (int pass2 = 0; pass2 < 2 && pick < 0; ++pass2) {
+            for (int k = 0; k < n; ++k) if (inRange[k] && !(s_roamTried & (1u << k))) { pick = k; break; }
+            if (pick < 0) s_roamTried = 0;   // every one in range has had a turn: start over
+        }
+    }
+    if (pick >= 0) {
+        s_roamTried |= (uint8_t)(1u << pick);
+        // Already the driver's network (the usual case: the stored one is back in range): a
+        // plain begin, nothing to commit when it comes up.
+        wifi_config_t cur = {};
+        const bool same = esp_wifi_get_config(WIFI_IF_STA, &cur) == ESP_OK &&
+                          !strncmp((const char *)cur.sta.ssid, s[pick], 32) &&
+                          !strncmp((const char *)cur.sta.password, pw[pick], 64);
+        memset(&cur, 0, sizeof(cur));
+        WiFi.persistent(false);
+        WiFi.begin(s[pick], pw[pick]);
+        s_roamCommitPending = !same;
+        memcpy(s_roamSsid, s[pick], 33);
+        Serial.printf("[wifi] known network '%s' in range (%d dBm) - joining\n", s[pick], (int)rssiOf[pick]);
+        diag::log("wifi roam %s", s[pick]);
+    } else if (pick == -1) {
+        Serial.printf("[wifi] none of %d known networks in range (%d seen)\n", n, found < 0 ? 0 : found);
+    }
+    memset(pw, 0, sizeof(pw));
+    return pick != -1;
+}
+
 // The join, started and then STARTED AGAIN until the driver takes it (ported from
 // Techtobi83/orb-os 2.22.12).
 //
@@ -1665,6 +1921,7 @@ void host_wifi_connect(const char *ssid, const char *pass) {
     WiFi.persistent(false);      // belt as well as braces, on the chance it does help
     g_wifiScanPausedAuto = false;
     g_wifiScanHoldUntil = millis() + 30000UL;     // longer than the knob's and the cable's 20 s attempt
+    s_roamCommitPending = false;                  // this join's caller commits it, not the roam
     WiFi.setAutoReconnect(false);
     WiFi.disconnect(false /*wifioff*/, false /*eraseap*/);
     snprintf(s_joinSsid, sizeof(s_joinSsid), "%s", ssid);
@@ -1690,6 +1947,10 @@ void host_wifi_commit_credentials(const char *ssid, const char *pass) {
     while (WiFi.status() != WL_CONNECTED && millis() < until) delay(50);
     Serial.printf("[wifi] credentials committed for %s (link %s)\n",
                   ssid, WiFi.status() == WL_CONNECTED ? "up" : "still settling");
+    // Every join a person makes (knob, cable, /wifi page) ends here, so this is where it joins
+    // the list. wifi_known_remember() itself refuses unless the link is up on this network; if
+    // it is still settling, the network task's link-up hook remembers it when it arrives.
+    wifi_known_remember(ssid, pass);
 }
 
 // 0 = still connecting, 1 = connected, 2 = failed/rejected.
@@ -2152,6 +2413,7 @@ static void handleWifi() {
     // core 3.x both wm.resetSettings() and WiFi.disconnect(true,true) can silently no-op
     // (they fail once the driver is off), so v1.3.19's reset still reconnected. Erasing that
     // namespace directly is unconditional — it works whatever state the WiFi driver is in.
+    wifi_known_clear();             // "forget the saved WiFi" means all of it, or a roam rejoins
     g_wm.resetSettings();           // best-effort driver-level erase first...
     WiFi.disconnect(false, true);   // ...keep WiFi up so the erase can actually run
     delay(100);
@@ -2546,7 +2808,21 @@ $('#f').onchange=async e=>{
 };
 </script>)HTML";
 
-// The /wifi page: scan, pick (or type) a network, enter its password, join.
+// A network name as a JSON string body: quote and backslash escaped, control bytes dropped
+// (an SSID is any 32 bytes, and one with a newline in it must not break the page).
+static String json_escape_name(const char *s) {
+    String o;
+    o.reserve(strlen(s) + 4);
+    for (; *s; ++s) {
+        const unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
+        else if (c >= 0x20)        o += (char)c;
+    }
+    return o;
+}
+
+// The /wifi page: scan, pick (or type) a network, enter its password, join, and the
+// remembered networks with a way to forget one.
 static const char WIFI_PAGE[] PROGMEM = R"HTML(<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Orb WiFi</title><style>
 *{box-sizing:border-box}body{font:16px system-ui;margin:0;padding:22px 18px 60px;background:#101418;color:#e8edf2;max-width:520px}
@@ -2558,6 +2834,8 @@ button{font:15px system-ui;padding:9px 14px;border:1px solid #3a444f;border-radi
 #m{margin-top:12px;white-space:pre-wrap}.ok{color:#7ddb8a}.bad{color:#ff8a6a}
 </style>
 <h1>WiFi</h1><p id=cur>Connected to …</p>
+<p class=dim style="margin:14px 0 6px">Remembered: if its network goes, the Orb looks for these, newest first.</p>
+<div id=known></div>
 <button id=scan>Scan</button><div id=list style="margin-top:12px"></div>
 <form id=f><input id=ssid placeholder="Network name" autocomplete=off required>
 <input id=pass type=password placeholder="Password (blank for an open network)" autocomplete=current-password>
@@ -2566,6 +2844,14 @@ button{font:15px system-ui;padding:9px 14px;border:1px solid #3a444f;border-radi
 const $=s=>document.querySelector(s),m=$('#m');
 const say=(t,c)=>{m.textContent=t;m.className=c||''};
 fetch('/wifi/status').then(r=>r.json()).then(d=>$('#cur').textContent='Connected to '+(d.current||'nothing'));
+const known=async()=>{const d=await (await fetch('/wifi/known')).json(),K=$('#known');K.textContent='';
+ if(!d.known.length){K.textContent='None yet.';K.className='dim';return}K.className='';
+ for(const n of d.known){const r=document.createElement('div');r.className='row';const a=document.createElement('span');a.textContent=n;r.append(a);
+  if(n===d.current){const b=document.createElement('span');b.className='dim';b.textContent='connected';r.append(b)}
+  else{const b=document.createElement('button');b.textContent='Forget';b.onclick=async()=>{if(!confirm('Forget '+n+'?'))return;
+   const x=await fetch('/wifi/forget',{method:'POST',body:new URLSearchParams({ssid:n})});if(!x.ok)say(await x.text(),'bad');known()};r.append(b)}
+  K.append(r)}};
+known();
 $('#scan').onclick=async()=>{$('#list').textContent='Scanning…';await fetch('/wifi/scan',{method:'POST'});
  for(let i=0;i<20;i++){await new Promise(r=>setTimeout(r,700));const d=await (await fetch('/wifi/networks')).json();
   if(d.scanning)continue;const L=$('#list');L.textContent='';
@@ -2842,6 +3128,7 @@ static bool request_theme_switch(const char *slug) {
 }
 
 void setup() {
+    s_knownMtx = xSemaphoreCreateMutex();   // WiFi memory; first, before anything can join a network
     // Room for one full orb_link put-data line (~400 bytes) to ARRIVE IN ONE USB burst
     // while loop() is busy rendering a frame. The default RX ring is 256 bytes, so a
     // long line overflowed it, the tail was dropped, and the half-line was discarded by
@@ -3917,7 +4204,25 @@ void setup() {
         const char *why = ""; const int st = serial_wifi_join_status(&why);
         String w = why; w.replace("\"", "'");
         g_web.send(200, "application/json", String("{\"state\":\"") + (st == 0 ? "joining" : st == 1 ? "joined" : "idle") +
-                   "\",\"why\":\"" + w + "\",\"current\":\"" + WiFi.SSID() + "\"}");
+                   "\",\"why\":\"" + w + "\",\"current\":\"" + json_escape_name(WiFi.SSID().c_str()) + "\"}");
+    }));
+    // WiFi memory: the remembered networks by NAME (never a password), and forgetting one.
+    // Both gated: the list says where this Orb has been, and forgetting changes it.
+    g_web.on("/wifi/known", HTTP_GET, gated([]{
+        char names[WIFI_KNOWN_MAX][33];
+        const int n = host_wifi_known_names(names, WIFI_KNOWN_MAX);
+        const String cur = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String();
+        String out = "{\"current\":\"" + json_escape_name(cur.c_str()) + "\",\"known\":[";
+        for (int i = 0; i < n; ++i) out += String(i ? ",\"" : "\"") + json_escape_name(names[i]) + "\"";
+        out += "]}";
+        g_web.send(200, "application/json", out);
+    }));
+    g_web.on("/wifi/forget", HTTP_POST, gated([]{
+        const String ssid = g_web.arg("ssid");
+        const int r = host_wifi_known_forget(ssid.c_str());
+        if (r == 0)      g_web.send(200, "text/plain", "forgotten");
+        else if (r == 2) g_web.send(409, "text/plain", "That is the network the Orb is on. Join another one first.");
+        else             g_web.send(404, "text/plain", "Not a network this Orb remembers.");
     }));
     g_web.on("/bright", gated(handleBright));
     g_web.on("/vol", gated(handleVol));
