@@ -15,6 +15,12 @@ enum AudioCue {
     // continue from 10.
     AUDIO_SPECIAL   = 10,   // a special aircraft: a sonar ping with its echo
     AUDIO_EMERGENCY = 11,   // an emergency squawk: three quick rising sweeps
+    // The Pet app (pet_store.cpp). Short, soft, and automatic as far as mute and night mode are
+    // concerned: they go through audio_play() like every other cue, so quiet() silences them.
+    AUDIO_PET_CHIRP   = 12, // a warm, a clean, lights: one short blip
+    AUDIO_PET_HAPPY   = 13, // fed, played with, loved: two rising notes
+    AUDIO_PET_FANFARE = 14, // hatched, grew up, a level, a streak: three rising notes
+    AUDIO_PET_SAD     = 15, // not now, or a goodbye: two falling notes
 };
 
 bool audio_begin();                 // init ES8311 + I2S + PA + playback task (call on core 1)

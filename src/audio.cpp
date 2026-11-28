@@ -412,6 +412,21 @@ static void play_cue(int cue) {
             if (s_pcmMono) play_pcm_mono(s_pcm, s_pcmLen); else play_pcm(s_pcm, s_pcmLen);
             s_playingPcm = nullptr;
         }
+    } else if (cue >= AUDIO_PET_CHIRP && cue <= AUDIO_PET_SAD) {
+        // The Pet's sounds: a few short soft notes at under half the alert level, because a
+        // pet that beeps like an emergency is one that gets its sound switched off.
+        static const struct { float f; int ms; } NOTES[4][3] = {
+            { { 1568.0f, 30 }, { 0, 0 },        { 0, 0 }        },   // chirp
+            { { 880.0f, 55 },  { 1175.0f, 70 }, { 0, 0 }        },   // happy
+            { { 784.0f, 60 },  { 988.0f, 60 },  { 1319.0f, 90 } },   // fanfare
+            { { 659.0f, 80 },  { 494.0f, 110 }, { 0, 0 }        },   // sad
+        };
+        for (const auto &n : NOTES[cue - AUDIO_PET_CHIRP]) {
+            if (n.ms <= 0 || superseded(myGen)) break;
+            size_t ns = gen_beep(buf, S_BUF_LEN, n.f, n.ms, amp * 0.4f);
+            i2s_write(I2S_PORT, buf, ns * 2, &bw, portMAX_DELAY);
+            delay(20);
+        }
     } else if (cue == AUDIO_WIND) {
         // A tick, not a beep: short, high and quiet, so a hundred of them in a row read as
         // a ratchet rather than as an alarm. Half amplitude for the same reason — this one
