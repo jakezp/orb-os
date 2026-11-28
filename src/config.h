@@ -159,6 +159,13 @@ static const float RANGE_STEPS_KM[] = {10.0f, 20.0f, 30.0f, 50.0f, 100.0f};
 #define NIGHT_FROM_DEFAULT  22             // hour it starts, local time
 #define NIGHT_TO_DEFAULT    7              // hour it ends
 #define NIGHT_VOICE_MAX_PCT 40             // spoken answers at night: at most 40% (of full level)
+// Special-aircraft alert (special_aircraft.h, main.cpp): a banner on the Flight Tracker and
+// a sound, for emergencies, rare types, rescue, military and low passes.
+#define SPECIAL_LOW_FT        2000.0f      // a low pass: below this...
+#define SPECIAL_LOW_KM        5.0f         // ...and within this of home
+#define SPECIAL_REPEAT_MS     (30UL * 60UL * 1000UL)   // the same aircraft again after this
+#define SPECIAL_SOUND_GAP_MS  8000UL       // between two sounds (emergencies skip the wait)
+#define SPECIAL_BANNER_MS     6000UL       // how long the banner stays up
 #define IDLE_DIM_MS         3600000UL      // default: dim the screen after 1 hour idle (Settings > Display)
 // Waking a dimmed screen by moving it. The accelerometer is read every 50 ms and the sum
 // of the three axis deltas between reads is compared with this, in LSB at ±2 g (16384

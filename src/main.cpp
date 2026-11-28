@@ -34,6 +34,7 @@
 #include "orb_link.h"
 #include "theme_pull.h"      // USB serial command channel: how a browser (Orb Studio) talks to this device
 #include "custom_weld.h"   // CUSTOM_WELD_HASH — lets a push tell whether new firmware is needed
+#include "special_aircraft.h" // special_classify: which aircraft get the banner + sound (portable, host-tested)
 #include "night_mode.h"    // night_window_active / night_cap_brightness (portable, host-tested)
 #include "orb_time.h"      // one honest read of the wall clock; NOT Arduino's retrying getLocalTime
 #include "theme_style.h"   // per-theme app roster (theme_style::apps())
@@ -132,6 +133,7 @@ static int                   g_nightTo   = NIGHT_TO_DEFAULT;
 static bool                  g_nightActive = false;
 static int                   g_chimeIdx = 0;                         // selected chime (Settings/NVS)
 static bool                  g_soundRadar = false;                   // on-device: radar pings on/off
+static bool                  g_specialAlert = true;                  // Settings > Sound > Special alert (NVS sndSpecial)
 static bool                  g_soundChime = false;                   // on-device: top-of-hour clock chime
 static int                   g_alertMode = 2;                        // 0=off 1=emergencies 2=new+emergencies (web/NVS)
 static float                 g_proximityKm = 0.0f;                   // proximity alert radius, km (0=off) (web/NVS)
@@ -747,6 +749,7 @@ static void loadSettings() {
     g_nightFrom        = constrain(p.getInt("nightFrom", NIGHT_FROM_DEFAULT), 0, 23);
     g_nightTo          = constrain(p.getInt("nightTo", NIGHT_TO_DEFAULT), 0, 23);
     g_soundRadar       = p.getBool("sndRadar", false);
+    g_specialAlert     = p.getBool("sndSpecial", true);
     g_soundChime       = p.getBool("sndChime", false);
     g_alertMode        = p.getInt("alertmode", 2);
     g_proximityKm      = p.getFloat("proxkm", 0.0f);
@@ -808,7 +811,9 @@ static void checkAudioEvents() {
 
         // new-in-range pings (on entry), gated by the alert mode
         if (isNew) {
-            if (emergency) { if (g_alertMode >= 1) audio_play(AUDIO_ALERT); }   // emergencies only / +new
+            // Emergencies and military belong to the special alert when that is on (its own
+            // sound and a banner); the plain double beep stays for an Orb with it switched off.
+            if (emergency) { if (g_alertMode >= 1 && !g_specialAlert) audio_play(AUDIO_ALERT); }
             else if (g_alertMode >= 2 && millis() - lastNew > 3000) {
                 audio_play(AUDIO_NEW);                                          // new contact (rate-limited)
                 lastNew = millis();
@@ -818,6 +823,145 @@ static void checkAudioEvents() {
     seen.swap(now);
     seenProx.swap(nowProx);
     first = false;
+}
+
+// ----------------------------- special aircraft ----------------------------------------
+//
+// "Something worth looking up for": an emergency squawk, a rare type, a rescue helicopter, a
+// military aircraft or a low pass close to home (special_aircraft.h says which). A banner on
+// the Flight Tracker and a sound of its own, independent of the per-contact radar pings that
+// most owners keep off because a busy sky makes them constant. Ported from
+// Techtobi83/orb-os 2.24.0.
+//
+// FLIGHT TRACKER ONLY. The feed polls only while the tracker is on screen (g_radarViewActive,
+// for the internal RAM reasons in docs/ARCHITECTURE.md), so this firmware has nothing to
+// announce anywhere else. The fork later added a once-a-minute background poll so the alert
+// fires on every screen (its 2.31.6); that is deliberately not ported.
+//
+// The sound goes through audio_play(), so mute and night mode silence it there, in one place.
+// The banner still shows when the sound cannot.
+
+// A child of the Flight Tracker's own screen, not lv_layer_top(): it then exists only where it
+// belongs, and hiding it is an ordinary redraw rather than the top-layer repaint dance that
+// knob_help and wind_notice need.
+static lv_obj_t *g_radarScreen = nullptr;   // set in setup(), the screen Flight Tracker owns
+static lv_obj_t *g_spotBanner  = nullptr;
+static lv_obj_t *g_spotLbl     = nullptr;
+static uint32_t  g_spotUntil   = 0;
+
+static void special_banner_show(const char *text, bool urgent) {
+    // The screen is shared with Weather (a tileview), so "on the Flight Tracker" is a test of
+    // which app is up, not of which screen exists.
+    if (!g_radarScreen || !g_radarViewActive) return;
+    if (!g_spotBanner) {
+        g_spotBanner = lv_obj_create(g_radarScreen);
+        lv_obj_remove_style_all(g_spotBanner);
+        lv_obj_set_size(g_spotBanner, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_bg_color(g_spotBanner, lv_color_hex(0x14110D), 0);
+        lv_obj_set_style_bg_opa(g_spotBanner, LV_OPA_90, 0);
+        lv_obj_set_style_radius(g_spotBanner, 16, 0);
+        lv_obj_set_style_border_width(g_spotBanner, 2, 0);
+        lv_obj_set_style_pad_hor(g_spotBanner, 16, 0);
+        lv_obj_set_style_pad_ver(g_spotBanner, 8, 0);
+        lv_obj_clear_flag(g_spotBanner, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        g_spotLbl = lv_label_create(g_spotBanner);
+        lv_obj_set_style_text_font(g_spotLbl, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(g_spotLbl, lv_color_hex(0xF2F0EA), 0);
+        lv_obj_set_style_text_align(g_spotLbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_center(g_spotLbl);
+    }
+    // Bordered in the theme's sweep colour so it belongs to the design it lands on; red for
+    // an emergency whatever the design.
+    lv_obj_set_style_border_color(g_spotBanner,
+        urgent ? lv_color_hex(0xFF3B30) : lv_color_hex(theme_style::radar().sweepColor), 0);
+    lv_label_set_text(g_spotLbl, text);
+    lv_obj_align(g_spotBanner, LV_ALIGN_TOP_MID, 0, 64);
+    lv_obj_clear_flag(g_spotBanner, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(g_spotBanner);   // over anything the scope created since
+    g_spotUntil = millis() + SPECIAL_BANNER_MS;
+}
+
+static void special_banner_hide() {
+    if (g_spotBanner) lv_obj_add_flag(g_spotBanner, LV_OBJ_FLAG_HIDDEN);
+    g_spotUntil = 0;
+}
+
+static void special_banner_tick() {
+    if (g_spotUntil && (int32_t)(millis() - g_spotUntil) >= 0) special_banner_hide();
+}
+
+// Each aircraft is announced once per SPECIAL_REPEAT_MS. A small fixed table rather than a
+// std::map of std::strings: a few hundred bytes, no heap traffic per poll, and when it is full
+// the oldest entry makes way.
+struct SpecialSeen { char hex[8]; uint32_t at; };
+static SpecialSeen g_specialSeen[24];
+
+static bool special_seen_recently(const char *hex, uint32_t now) {
+    for (const SpecialSeen &e : g_specialSeen)
+        if (e.hex[0] && strcmp(e.hex, hex) == 0 && now - e.at < SPECIAL_REPEAT_MS) return true;
+    return false;
+}
+static void special_remember(const char *hex, uint32_t now) {
+    SpecialSeen *slot = &g_specialSeen[0];
+    for (SpecialSeen &e : g_specialSeen) {
+        if (!e.hex[0] || strcmp(e.hex, hex) == 0 || now - e.at >= SPECIAL_REPEAT_MS) { slot = &e; break; }
+        if ((int32_t)(e.at - slot->at) < 0) slot = &e;       // otherwise the oldest
+    }
+    snprintf(slot->hex, sizeof(slot->hex), "%s", hex);
+    slot->at = now;
+}
+
+// The distance in the owner's units, the same factors the scope uses.
+static void special_distance(double km, char *out, size_t n) {
+    if (g_units == 0)      snprintf(out, n, "%.0f nm", km * 0.539957);
+    else if (g_units == 2) snprintf(out, n, "%.0f mi", km * 0.621371);
+    else                   snprintf(out, n, "%.0f km", km);
+}
+
+static void checkSpecialAircraft() {
+    if (!g_specialAlert || !g_radarViewActive) return;
+    static uint32_t s_lastSound = 0;
+    const uint32_t now = millis();
+    for (const Aircraft &ac : g_snap) {
+        const double d = geo::haversineKm(g_settings.homeLat, g_settings.homeLon, ac.lat, ac.lon);
+        if (d > g_settings.rangeKm) continue;                 // what the scope shows, no further
+        const char *hex = ac.hex.c_str();
+        if (!hex[0] || special_seen_recently(hex, now)) continue;
+        char why[32];
+        const SpecialKind k = special_classify(ac.squawk, ac.type.c_str(), ac.flight.c_str(), ac.military,
+                                               ac.onGround, ac.altBaro, d, why, sizeof(why));
+        if (k == SPECIAL_NONE) continue;
+        special_remember(hex, now);
+        const bool urgent = k == SPECIAL_EMERGENCY;
+        char dist[16], line[80];
+        special_distance(d, dist, sizeof(dist));
+        snprintf(line, sizeof(line), "%s\n%s  %s", why, ac.flight.length() ? ac.flight.c_str() : hex, dist);
+        Serial.printf("[special] %s %s (%s) %.1f km\n", ac.flight.c_str(), why, ac.type.c_str(), d);
+        diag::log("special %s %s", ac.flight.length() ? ac.flight.c_str() : hex, why);
+        special_banner_show(line, urgent);
+        // Muted or at night audio_play() plays nothing, so the gap is only spent on a real sound
+        // in the sense that matters: two specials 3 s apart get one ping.
+        if (audio_present() && (urgent || now - s_lastSound > SPECIAL_SOUND_GAP_MS)) {
+            audio_play(urgent ? AUDIO_EMERGENCY : AUDIO_SPECIAL);
+            s_lastSound = now;
+        }
+    }
+}
+
+bool host_sound_special() { return g_specialAlert; }
+void host_sound_set_special(bool on) {
+    g_specialAlert = on;
+    if (!on) special_banner_hide();
+    Preferences p; p.begin("capsuleradar", false); p.putBool("sndSpecial", on); p.end();
+}
+void host_sound_preview_special() { if (audio_present()) audio_play(AUDIO_SPECIAL); }
+
+// The banner and the sound without waiting for an A380 (/alerts?special_test=0|1), for hearing
+// it and for checking a theme's colours against the banner. Through audio_play(), so it
+// respects mute and night like the real thing: test the banner silently with mute on.
+static void special_test(bool urgent) {
+    special_banner_show(urgent ? "EMERGENCY 7700\nTEST" : "Airbus A380\nTEST", urgent);
+    if (audio_present()) audio_play(urgent ? AUDIO_EMERGENCY : AUDIO_SPECIAL);
 }
 
 // Feed query radius: wider than the display range (so off-range traffic shows as edge
@@ -1003,7 +1147,7 @@ static void radar_show_home_custom() {
 }
 static void radar_turn_select(int delta) { radar::knobTurn(delta); }
 static void radar_press_custom_or_theme() { radar::knobPress(); }
-static void radar_exit_release_style() { radar::knobExit(); g_radarViewActive = false; }
+static void radar_exit_release_style() { radar::knobExit(); g_radarViewActive = false; special_banner_hide(); }
 void host_wx_zoom_set(int tier);   // defined below, near the other weather-units hosts
 int  host_wx_zoom_tier();
 
@@ -2526,6 +2670,10 @@ static void handleVol() {
 
 static void handleAlerts() {   // what triggers the alert sound (live)
     if (g_web.hasArg("mode")) g_alertMode   = constrain((int)g_web.arg("mode").toInt(), 0, 2);
+    if (g_web.hasArg("special")) {                     // the special-aircraft alert on/off
+        g_specialAlert = g_web.arg("special").toInt() != 0;
+        if (!g_specialAlert) special_banner_hide();
+    }
     if (g_web.hasArg("prox")) {
         g_proximityKm = g_web.arg("prox").toFloat();   // km (0 = off)
         g_requeryKm = queryRadiusKm();                 // the query must cover the new alert circle
@@ -2536,8 +2684,10 @@ static void handleAlerts() {   // what triggers the alert sound (live)
         p.begin("capsuleradar", false);
         p.putInt("alertmode", g_alertMode);
         p.putFloat("proxkm", g_proximityKm);
+        p.putBool("sndSpecial", g_specialAlert);
         p.end();
     }
+    if (g_web.hasArg("special_test")) special_test(g_web.arg("special_test").toInt() != 0);
     g_web.send(200, "text/plain", "ok");
 }
 
@@ -3453,6 +3603,7 @@ void setup() {
     // default custom_apps.h has all apps on, so a stock build / single-screen push
     // is unchanged.
     lv_obj_t *radarScreen = lv_scr_act();
+    g_radarScreen = radarScreen;    // the special-aircraft banner lives here
     psram_mark("after display+radar");
     clockview::init();
     psram_mark("after clockview");
@@ -4427,6 +4578,7 @@ void loop() {
     // own. Returns immediately unless the wind screen is up.
     wind_notice::animate();
     update_hold_warning();          // countdown while the button is held (see build_hold_warning)
+    special_banner_tick();          // take the special-aircraft banner down when its time is up
     {   // night mode follows the clock; a few seconds' lag at the hour is nobody's problem
         static uint32_t s_nightCheck = 0;
         if (millis() - s_nightCheck > 5000UL) { s_nightCheck = millis(); night_update(); }
@@ -4555,6 +4707,7 @@ void loop() {
             g_acDirty = false;         // g_aircraft now holds the previous snapshot (overwritten next poll)
             xSemaphoreGive(g_ac_mutex);
             checkAudioEvents();                // ping new-in-range / emergency / military, any screen
+            checkSpecialAircraft();            // banner + sound for special aircraft (Flight Tracker)
             if (g_radarViewActive) {
                 // Timed because this is the one chunk of per-poll work that lands on the
                 // RENDER thread: everything else about a poll happens on core 0. If a poll

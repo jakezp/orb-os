@@ -188,6 +188,10 @@ bool host_sound_chime() { return true; }
 void host_sound_set_chime(bool) {}
 void host_sound_preview_chime() {}
 void host_sound_preview_beep() {}
+static bool s_simSpecial = true;
+bool host_sound_special() { return s_simSpecial; }
+void host_sound_set_special(bool on) { s_simSpecial = on; }
+void host_sound_preview_special() {}
 int  host_chime_count() { return 1; }
 const char *host_chime_name(int) { return "Westminster"; }
 int  host_chime_index() { return 0; }
