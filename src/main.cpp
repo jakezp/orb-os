@@ -84,6 +84,7 @@
 #endif
 #include <esp_system.h>             // esp_reset_reason() for /health
 #include <errno.h>
+#include <Wire.h>                   // /i2cscan
 // Write diagnostics kept by the vendored SD driver (lib/SD/src/sd_diskio.cpp).
 extern uint32_t orb_sd_busy_max_ms, orb_sd_write_errors;
 extern uint8_t  orb_sd_last_data_token;
@@ -3427,6 +3428,14 @@ void setup() {
                 (unsigned)orb_sd_last_data_token);
         }
         g_web.sendContent("", 0);
+    });
+    g_web.on("/i2cscan", []{   // which chips answer on the shared I2C bus
+        String out;
+        for (uint8_t a = 0x08; a < 0x78; ++a) {
+            Wire.beginTransmission(a);
+            if (Wire.endTransmission(true) == 0) { char b[8]; snprintf(b, sizeof(b), "0x%02x ", a); out += b; }
+        }
+        g_web.send(200, "text/plain", out + "\n");
     });
     g_web.on("/touch", []{   // touch controller + gesture counters (touch_input)
         char buf[384];
