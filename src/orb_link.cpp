@@ -30,6 +30,7 @@
 #include "dave_link.h"   // ?orb dave ...: pairing and a signed ping over the cable
 #include "audio.h"       // ?orb mic: the microphone level
 #include "wake_word.h"   // ?orb wake: the on-device wake-word detector
+#include "assistant.h"   // ?orb wake on|off
 #include "wake_model_hey_jarvis.h"
 #endif
 void host_set_poll_override(uint32_t ms);   // main.cpp
@@ -956,6 +957,36 @@ void cmd_dave(const char *arg) {
 #endif
 }
 
+// "micdump [ms]": record and print the raw 16 kHz mono PCM as base64 lines ("MICDUMP <b64>",
+// then "MICDUMP END"), so what the Orb really hears can be checked off the device.
+void cmd_micdump(const char *arg) {
+#ifdef ARDUINO
+    const int ms = constrain(arg && *arg ? atoi(arg) : 3000, 200, 8000);
+    const int want = 16 * ms;
+    int16_t *pcm = (int16_t *)heap_caps_malloc((size_t)want * 2, MALLOC_CAP_SPIRAM);
+    if (!pcm) { reply_error("no memory"); return; }
+    assistant::pauseWake(true);
+    audio_mic_enable(true);
+    int got = 0;
+    const uint32_t until = millis() + ms + 1500;
+    while (got < want && millis() < until) got += audio_mic_read(pcm + got, want - got > 480 ? 480 : want - got, 200);
+    assistant::pauseWake(false);
+    const uint8_t *b = (const uint8_t *)pcm;
+    const size_t len = (size_t)got * 2;
+    unsigned char line[1100];
+    for (size_t off = 0; off < len; off += 768) {
+        size_t olen = 0;
+        mbedtls_base64_encode(line, sizeof(line), &olen, b + off, (len - off) > 768 ? 768 : (len - off));
+        line[olen] = 0;
+        Serial.printf("MICDUMP %s\n", (const char *)line);
+    }
+    Serial.println("MICDUMP END");
+    heap_caps_free(pcm);
+#else
+    reply_error("device only");
+#endif
+}
+
 // "mic [ms]": record the room (default 3000 ms) and report its level. Blocks the loop meanwhile.
 void cmd_mic(const char *arg) {
 #ifdef ARDUINO
@@ -993,6 +1024,27 @@ void cmd_mic(const char *arg) {
 void cmd_wake(const char *arg) {
 #ifdef ARDUINO
     const char *sub = arg ? arg : "";
+    if (!strcmp(sub, "on") || !strcmp(sub, "off")) {
+        assistant::setWake(!strcmp(sub, "on"));
+        out_reset(); out_fmt("{\"ok\":true,\"wake\":%s,\"word\":", assistant::wakeOn() ? "true" : "false");
+        out_json_string(assistant::wakeWord()); out_str("}"); out_send();
+        return;
+    }
+    if (!strncmp(sub, "gain ", 5)) {
+        assistant::setWakeGain(atoi(sub + 5));
+        out_reset(); out_fmt("{\"ok\":true,\"gain\":%d}", assistant::wakeGain()); out_send();
+        return;
+    }
+    if (!strcmp(sub, "test")) {
+        static char b[200];
+        assistant::wakeSelfTest(b, sizeof(b));
+        out_reset(); out_str(b); out_send();
+        return;
+    }
+    if (!strcmp(sub, "bench") && wake_word::active()) {
+        reply_error("the live wake listener owns the detector; say the word instead, or read \"wake\"");
+        return;
+    }
     if (!strcmp(sub, "bench")) {
         constexpr size_t kRate = 16000, kSamples = 3 * kRate, kSilent = kRate, kChunk = 512;
         int16_t *pcm = (int16_t *)heap_caps_malloc(kSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM);
@@ -1100,6 +1152,7 @@ void dispatch(char *line) {
     else if (!strcmp(line, "sync-status")) cmd_sync_status();
     else if (!strcmp(line, "dave"))      cmd_dave(arg);
     else if (!strcmp(line, "mic"))       cmd_mic(arg);
+    else if (!strcmp(line, "micdump"))   cmd_micdump(arg);
     else if (!strcmp(line, "wake"))      cmd_wake(arg);
     else                                 reply_error("unknown command");
 }

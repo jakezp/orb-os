@@ -7,8 +7,13 @@
 #include <esp_heap_caps.h>
 #include "audio.h"
 #include "dave_link.h"
+#include "app_shell.h"
+#include "wake_word.h"
+#include "wake_model_hey_jarvis.h"   // stand-in until the "hey dave" model is trained
+#include "wake_test_clip.h"          // ?orb wake test
 
 #include <Preferences.h>
+#include <freertos/idf_additions.h>
 
 namespace {
 
@@ -33,6 +38,14 @@ float          s_maxRms = 0;            // loudest 30 ms frame of the last recor
 bool           s_fresh = true;          // next question starts a new conversation
 volatile bool  s_volChanged = false;    // turned while speaking: saved once the answer ends
 volatile int   s_voiceVol = 100;        // spoken answers' own volume (NVS "avol"), not the alert volume
+volatile bool  s_wakeOn = true;         // NVS "wake"
+volatile bool  s_woke = false;          // the word was heard; loop() opens the Assistant
+volatile bool  s_byWake = false;        // this question was started by the wake word
+volatile uint32_t s_quietUntil = 0;     // no listening until then (the Orb's own voice is fading)
+TaskHandle_t   s_wakeTask = nullptr;
+volatile bool  s_wakeTesting = false;   // the self-test owns the detector
+volatile int   s_wakeGain = 1;          // NVS "wgain": software gain on the wake word's audio only
+const wake_word::Model &WAKE_MODEL = wake_word::kHeyJarvis;
 Texts         *s_t = nullptr;            // PSRAM
 TaskHandle_t   s_task = nullptr;
 enum class Cmd : uint8_t { None, Listen, Ping };
@@ -149,6 +162,7 @@ void run_question() {
     if (!wav) { fail("Not enough memory to listen."); return; }
     int16_t *pcm = (int16_t *)(wav + 44);
     if (!audio_mic_enable(true)) { heap_caps_free(wav); fail("The microphone didn't start."); return; }
+    if (s_byWake) { vTaskDelay(pdMS_TO_TICKS(180)); audio_mic_enable(false); audio_mic_enable(true); }   // past the tick, stale samples dropped
     set_stage(Stage::Listening);
     status("Listening...");
     set_text(s_t->q, sizeof(s_t->q), "");
@@ -180,8 +194,9 @@ void run_question() {
         else if (spoke) { quietMs += 30; if (quietMs >= END_PAUSE_MS) break; }
         if (!spoke && elapsed >= NO_SPEECH_MS) break;
     }
-    audio_mic_enable(false);
+    if (!s_wakeOn) audio_mic_enable(false);
     s_level = 0;
+    s_byWake = false;
     Serial.printf("[assist] heard %d samples, loudest frame %.0f, floor %.0f, speech %lu ms, %s\n",
                   got, s_maxRms, floor, (unsigned long)speechMs, spoke ? "spoke" : "silent");
     if (!s_open) { heap_caps_free(wav); return; }
@@ -255,6 +270,7 @@ void run_question() {
     }
     dave_link::release(cur);
     audio_set_voice_level(-1);
+    s_quietUntil = millis() + 1200;
     if (s_volChanged) { s_volChanged = false; save_voice_volume(); }
     if (s_open) set_stage(Stage::Answered);
 }
@@ -296,7 +312,120 @@ void resolve_stage() {
     }
 }
 
+// The always-on listener. Reads 30 ms frames and feeds the detector, except while the Assistant
+// is using the microphone or the speaker; the detector is reset on the way back so nothing
+// half-heard before the pause can complete a match after it.
+bool busy_for_wake() {
+    if (s_wakeTesting) return true;
+    const Stage st = s_stage;
+    return (s_open && (st == Stage::Listening || st == Stage::Thinking || st == Stage::Speaking)) ||
+           s_cmd != Cmd::None || (int32_t)(millis() - s_quietUntil) < 0;
+}
+
+void wake_task(void *) {
+    static int16_t frame[FRAME];
+    bool paused = true;
+    for (;;) {
+        if (!s_wakeOn || !wake_word::active() || busy_for_wake()) {
+            if (!paused) { wake_word::reset(); paused = true; }
+            vTaskDelay(pdMS_TO_TICKS(60));
+            continue;
+        }
+        if (paused) { audio_mic_enable(true); paused = false; }
+        const int n = audio_mic_read(frame, FRAME, 200);
+        if (n <= 0) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
+        if (busy_for_wake()) continue;
+        if (s_wakeGain > 1) {
+            const int g = s_wakeGain;
+            for (int i = 0; i < n; ++i) { const int v = frame[i] * g; frame[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v; }
+        }
+        if (wake_word::feed(frame, (size_t)n)) {
+            Serial.printf("[wake] \"%s\" (p=%.2f)\n", WAKE_MODEL.name, wake_word::stats().lastProbability);
+            s_woke = true;
+            s_quietUntil = millis() + 1500;    // one utterance, one question
+        }
+    }
+}
+
 }  // namespace
+
+void assistant::begin() {
+    { Preferences p; p.begin("capsuleradar", true); s_wakeOn = p.getBool("wake", true); s_wakeGain = p.getInt("wgain", 1); p.end(); }
+    if (!wake_word::begin(WAKE_MODEL)) { Serial.println("[wake] detector did not start; push or tap still works"); return; }
+    audio_mic_enable(true);
+    // Stack in PSRAM: internal RAM is what the WiFi and lwIP buffers live on, and this task
+    // never touches flash (no NVS), which is the one thing a PSRAM-stack task must not do.
+    // Priority 4, above the flight feed's JSON parsing (1): the microphone's DMA holds only
+    // 64 ms, and at equal priority a long parse let it overflow, dropping ~9% of the audio in
+    // chunks that break words apart (measured 91 of 100 features a second, never a detection).
+    if (xTaskCreatePinnedToCoreWithCaps(wake_task, "wake", 6144, nullptr, 4, &s_wakeTask, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+        xTaskCreatePinnedToCore(wake_task, "wake", 6144, nullptr, 4, &s_wakeTask, 0);
+    Serial.printf("[wake] listening for \"%s\" (%s)\n", WAKE_MODEL.name, s_wakeOn ? "on" : "off");
+}
+
+void assistant::tick() {
+    if (!s_woke) return;
+    s_woke = false;
+    // From any screen: the Assistant comes up and starts listening, as if pushed.
+    if (app_shell::index() != app_shell::APP_ASSISTANT) app_shell::selectApp(app_shell::APP_ASSISTANT);
+    if (!dave_link::paired() || s_stage == Stage::Unpaired) return;      // the screen says to pair
+    if (s_stage == Stage::Idle || s_stage == Stage::Answered || s_stage == Stage::Error) {
+        audio_play(AUDIO_WIND);       // a short tick: "I'm listening"
+        s_byWake = true;
+        command(Cmd::Listen);
+    }
+}
+
+void assistant::setWake(bool on) {
+    s_wakeOn = on;
+    Preferences p; p.begin("capsuleradar", false); p.putBool("wake", on); p.end();
+    if (!on && !s_open) audio_mic_enable(false);
+}
+bool assistant::wakeSelfTest(char *out, size_t cap) {
+    if (!wake_word::active()) { snprintf(out, cap, "{\"ok\":false,\"error\":\"detector not running\"}"); return false; }
+    s_wakeTesting = true;
+    vTaskDelay(pdMS_TO_TICKS(300));          // let the listener finish its frame and pause
+    wake_word::reset();
+    const wake_word::Stats before = wake_word::stats();
+    const size_t n = sizeof(kWakeTestClip) / sizeof(kWakeTestClip[0]);
+    float maxp = 0; int fired = 0;
+    for (size_t i = 0; i < n; i += FRAME) {
+        const size_t k = (n - i) < (size_t)FRAME ? (n - i) : (size_t)FRAME;
+        if (wake_word::feed(kWakeTestClip + i, k)) ++fired;
+        const float p = wake_word::stats().lastProbability;
+        if (p > maxp) maxp = p;
+    }
+    const wake_word::Stats after = wake_word::stats();
+    wake_word::reset();
+    s_wakeTesting = false;
+    snprintf(out, cap, "{\"ok\":true,\"samples\":%u,\"features\":%lu,\"invokes\":%lu,\"maxProbability\":%.3f,\"detections\":%d}",
+             (unsigned)n, (unsigned long)(after.features - before.features), (unsigned long)(after.invokes - before.invokes), maxp, fired);
+    return fired > 0;
+}
+
+void assistant::pauseWake(bool on) { s_wakeTesting = on; if (on) vTaskDelay(pdMS_TO_TICKS(300)); }
+
+void assistant::setWakeGain(int g) {
+    s_wakeGain = g < 1 ? 1 : g > 32 ? 32 : g;
+    Preferences p; p.begin("capsuleradar", false); p.putInt("wgain", s_wakeGain); p.end();
+    wake_word::reset();
+}
+int assistant::wakeGain() { return s_wakeGain; }
+
+bool assistant::wakeOn() { return s_wakeOn && wake_word::active(); }
+const char *assistant::wakeWord() {
+    // "hey_jarvis" -> "Hey Jarvis"
+    static char b[32];
+    size_t n = 0; bool up = true;
+    for (const char *p = WAKE_MODEL.name; *p && n + 1 < sizeof(b); ++p) {
+        const char c = *p == '_' ? ' ' : *p;
+        b[n++] = up && c >= 'a' && c <= 'z' ? (char)(c - 32) : c;
+        up = c == ' ';
+    }
+    b[n] = 0;
+    return b;
+}
 
 void assistant::open() {
     if (!s_t) { s_t = (Texts *)ps(sizeof(Texts)); if (s_t) memset(s_t, 0, sizeof(Texts)); }
@@ -366,6 +495,37 @@ void assistant::texts(char *q, size_t qn, char *a, size_t an, char *st, size_t s
 #else   // the simulator: a screen that explains itself
 
 namespace { uint32_t s_v = 1; }
+void assistant::begin() {}
+bool assistant::wakeSelfTest(char *json, size_t cap) { if (cap) json[0] = 0; return false; }
+void assistant::setWakeGain(int) {}
+void assistant::pauseWake(bool) {}
+int assistant::wakeGain() { return 1; }
+void assistant::tick() {}
+void assistant::setWake(bool) {}
+bool assistant::wakeSelfTest(char *out, size_t cap) {
+    if (!wake_word::active()) { snprintf(out, cap, "{\"ok\":false,\"error\":\"detector not running\"}"); return false; }
+    s_wakeTesting = true;
+    vTaskDelay(pdMS_TO_TICKS(300));          // let the listener finish its frame and pause
+    wake_word::reset();
+    const wake_word::Stats before = wake_word::stats();
+    const size_t n = sizeof(kWakeTestClip) / sizeof(kWakeTestClip[0]);
+    float maxp = 0; int fired = 0;
+    for (size_t i = 0; i < n; i += FRAME) {
+        const size_t k = (n - i) < (size_t)FRAME ? (n - i) : (size_t)FRAME;
+        if (wake_word::feed(kWakeTestClip + i, k)) ++fired;
+        const float p = wake_word::stats().lastProbability;
+        if (p > maxp) maxp = p;
+    }
+    const wake_word::Stats after = wake_word::stats();
+    wake_word::reset();
+    s_wakeTesting = false;
+    snprintf(out, cap, "{\"ok\":true,\"samples\":%u,\"features\":%lu,\"invokes\":%lu,\"maxProbability\":%.3f,\"detections\":%d}",
+             (unsigned)n, (unsigned long)(after.features - before.features), (unsigned long)(after.invokes - before.invokes), maxp, fired);
+    return fired > 0;
+}
+
+bool assistant::wakeOn() { return false; }
+const char *assistant::wakeWord() { return ""; }
 void assistant::open() { ++s_v; }
 void assistant::close() {}
 void assistant::press() {}

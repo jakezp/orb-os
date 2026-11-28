@@ -52,6 +52,7 @@ static SemaphoreHandle_t s_sem = nullptr;
 static SemaphoreHandle_t s_i2sLock = nullptr;
 static volatile bool     s_micOn = false;
 static bool              s_micAlways = false;  // I2S receives from boot and the ES7210 never stops
+static SemaphoreHandle_t s_micLock = nullptr;  // readers of the always-on microphone take turns
 static bool es7210_setup();    // I2S is in send+receive and the ES7210 is running
 static bool              s_es7210Ready = false;
 
@@ -407,6 +408,7 @@ bool audio_begin() {
     s_sem = xSemaphoreCreateBinary();
     s_i2sLock = xSemaphoreCreateMutex();
     if (s_micAlways && !es7210_setup()) s_micAlways = false;   // no ADC: the speaker still works
+    s_micLock = xSemaphoreCreateMutex();
     // 2048, not 4096. Measured with uxTaskGetStackHighWaterMark on the device: this task
     // never came within 3,276 bytes of filling its 4 KB, i.e. it uses about 820 B. The other
     // 3 KB sat reserved in INTERNAL RAM, which is the memory the networking stack starves
@@ -570,12 +572,12 @@ bool audio_mic_enable(bool on) {
     if (s_micAlways) {
         // The port is already receiving and the ADC is running: "on" only means start
         // reading, from now. What the DMA buffered while nobody was listening is stale.
-        if (on && xSemaphoreTake(s_i2sLock, pdMS_TO_TICKS(500)) == pdTRUE) {
+        if (on && s_micLock && xSemaphoreTake(s_micLock, pdMS_TO_TICKS(500)) == pdTRUE) {
             static int16_t junk[256 * 2];
             size_t br = 0;
             for (int i = 0; i < 8; ++i)
                 if (i2s_read(I2S_PORT, junk, sizeof(junk), &br, 0) != ESP_OK || br == 0) break;
-            xSemaphoreGive(s_i2sLock);
+            xSemaphoreGive(s_micLock);
         }
         s_micOn = on;
         Serial.printf("[mic] %s\n", on ? "on" : "off");
@@ -603,7 +605,12 @@ int audio_mic_read(int16_t *out, int maxSamples, int timeoutMs) {
     if (!s_micOn || !out || maxSamples <= 0) return 0;
     static int16_t frame[256 * 2];                     // stereo frames, read in small pieces
     int got = 0;
-    if (xSemaphoreTake(s_i2sLock, pdMS_TO_TICKS(timeoutMs)) != pdTRUE) return 0;
+    // With the port receiving from boot, a read never races a driver rebuild, so it takes only
+    // the microphone's own lock (readers take turns over `frame`). Taking the playback lock
+    // starved the wake word: the audio task holds that for the whole of every sound, and a
+    // ticking clock plays one every second (2026-11-29: 3.9 s of audio heard in 75 s).
+    SemaphoreHandle_t lock = s_micAlways ? s_micLock : s_i2sLock;
+    if (!lock || xSemaphoreTake(lock, pdMS_TO_TICKS(timeoutMs)) != pdTRUE) return 0;
     while (got < maxSamples) {
         int want = maxSamples - got;
         if (want > 256) want = 256;
@@ -614,6 +621,6 @@ int audio_mic_read(int16_t *out, int maxSamples, int timeoutMs) {
         got += n;
         if (n < want) break;
     }
-    xSemaphoreGive(s_i2sLock);
+    xSemaphoreGive(lock);
     return got;
 }

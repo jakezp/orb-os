@@ -33,7 +33,12 @@ const char *hint_for(assistant::Stage st) {
     case assistant::Stage::Listening: return "push when you're done";
     case assistant::Stage::Thinking:  return "";
     case assistant::Stage::Speaking:  return "push to stop · turn for volume";
-    default:                          return "push or tap to ask · turn to switch";
+    default: {
+        static char b[64];
+        if (assistant::wakeOn()) snprintf(b, sizeof(b), "say \"%s\", or push · turn to switch", assistant::wakeWord());
+        else snprintf(b, sizeof(b), "push or tap to ask · turn to switch");
+        return b;
+    }
     }
 }
 

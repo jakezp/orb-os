@@ -24,6 +24,19 @@ namespace assistant {
         Error,       // the message says what went wrong; a push tries again
     };
 
+    // The wake word: a core-0 task listens all the time (except while the Assistant itself is
+    // listening, thinking or speaking) and, on the word, opens the Assistant and starts a
+    // question. On by default; "wake off" over the cable, or setWake(false), turns it off.
+    void begin();         // setup(), after audio and dave_link
+    void tick();          // loop(): acts on a detection (switches app; core 1 only)
+    void setWake(bool on);
+    bool wakeOn();
+    const char *wakeWord();   // what to say, e.g. "Hey Jarvis"
+    bool wakeSelfTest(char *json, size_t cap);   // a recorded "Hey Jarvis" straight into the detector
+    void pauseWake(bool on);  // hold the listener off the microphone (diagnostics)
+    void setWakeGain(int g);  // software gain on the wake word's audio (1..32), saved
+    int  wakeGain();
+
     void open();          // the screen came up: a fresh conversation
     void close();         // the screen went away: stop listening/speaking
     void press();         // push or tap

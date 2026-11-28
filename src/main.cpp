@@ -51,6 +51,7 @@
 #include "web_auth.h"                // who may change this Orb over WiFi
 #include "dave_link.h"               // pairing and signed requests to Dave on the home Mac
 #include "assistant_view.h"          // the Assistant app: ask Dave by voice
+#include "assistant.h"               // the wake word (assistant::begin/tick)
 #include "app_shell.h"               // "channel changer": knob flips between apps
 #include "input_router.h"            // shared knob->app_shell routing (device + sim)
 #include "diag_log.h"                // RTC-memory event ring buffer, survives a reboot
@@ -3094,6 +3095,7 @@ void setup() {
         audio_set_volume(g_volume);
         audio_set_muted(g_muted);
     }
+    assistant::begin();             // the wake-word listener (needs the always-on mic from audio_begin)
 
     // --- Radar UI ----------------------------------------------------------
     // radar::init() runs inside display::begin() (LVGL must be up first).
@@ -3908,6 +3910,7 @@ void loop() {
     wind_notice::tick();
     web_auth::tick();               // the on-screen access code expires
     dave_link::tick();              // the pairing code on screen while Dave waits for approval
+    assistant::tick();              // a heard wake word opens the Assistant and starts a question
     // And step the crank toward the knob, on the loop's clock rather than on a timer of its
     // own. Returns immediately unless the wind screen is up.
     wind_notice::animate();
