@@ -53,6 +53,8 @@
 #include "web_auth.h"                // who may change this Orb over WiFi
 #include "dave_link.h"               // pairing and signed requests to Dave on the home Mac
 #include "assistant_view.h"          // the Assistant app: ask Dave by voice
+#include "pet_store.h"                // the virtual pet: its state, clock and NVS (orbpet)
+#include "pet_view.h"                 // ... and its screen
 #include "assistant.h"               // the wake word (assistant::begin/tick)
 #include "app_shell.h"               // "channel changer": knob flips between apps
 #include "input_router.h"            // shared knob->app_shell routing (device + sim)
@@ -1387,6 +1389,7 @@ void host_factory_reset() {
     p.begin("capsuleradar", false);
     p.clear();
     p.end();
+    pet_store::wipe();              // the pet goes with the rest: the Orb is being handed on
 
     g_wm.resetSettings();           // best-effort driver-level erase first...
     WiFi.disconnect(false, true);   // ...keep WiFi up so the erase can actually run
@@ -3585,6 +3588,7 @@ void setup() {
     knob::begin();     // rotary encoder on GPIO16/17/18
     touch_input::begin();   // CST9217: tap / swipe / drag, mapped onto the knob
     dave_link::begin();     // loads any pairing from NVS; starts its worker on core 0
+    pet_store::begin();     // the pet: loads from NVS (orbpet), lives from here on whatever is shown
 
     // --- App shell: the knob flips between full-screen apps ------------------
     // Clock goes first (app index 0, the boot app) on purpose: it's the only app that
@@ -3650,6 +3654,12 @@ void setup() {
     app_shell::addLazy("Assistant", assistview::build, assistview::destroy,
                        assistview::onPress, assistview::onTurn, false,
                        assistview::onEnter, assistview::onExit, false);
+    // The Pet (APP_PET): turn to choose, push or tap to do it. Lazy like the Assistant; its art
+    // buffer is PSRAM taken on enter and given back on exit. The pet itself lives in pet_store
+    // and goes on ageing whichever app is shown (loop() below).
+    app_shell::addLazy("Pet", petview::build, petview::destroy,
+                       petview::onPress, petview::onTurn, false,
+                       petview::onEnter, petview::onExit, false);
     app_shell::addLazy(theme_style::names().settings,
                        settingsview::build, settingsview::destroy,
                        settingsview::onPress, settingsview::onTurn,
@@ -4579,6 +4589,7 @@ void loop() {
     wind_notice::animate();
     update_hold_warning();          // countdown while the button is held (see build_hold_warning)
     special_banner_tick();          // take the special-aircraft banner down when its time is up
+    pet_store::loop(petview::shown());   // the pet ages on every screen; saves at most once a minute
     {   // night mode follows the clock; a few seconds' lag at the hour is nobody's problem
         static uint32_t s_nightCheck = 0;
         if (millis() - s_nightCheck > 5000UL) { s_nightCheck = millis(); night_update(); }

@@ -1,4 +1,5 @@
 #include "settings_view.h"
+#include "pet_store.h"   // Settings > Sound > Pet sounds
 #include "app_shell.h"
 #include "app_theme.h"
 #include "theme_select.h"   // which Launch Kit design (of however many are installed on the SD card) is active
@@ -201,7 +202,7 @@ namespace {
     #define WHEEL_FADE     (chrome().wheelFade)
 
     // --- sound submenu ---
-    enum { SND_RADAR = 0, SND_SPECIAL, SND_CHIME, SND_CHIME_SEL, SND_CHIME_VOL, SND_TICK_VOL, SND_VOLUME, SND_BACK, SND_COUNT };
+    enum { SND_RADAR = 0, SND_SPECIAL, SND_PET, SND_CHIME, SND_CHIME_SEL, SND_CHIME_VOL, SND_TICK_VOL, SND_VOLUME, SND_BACK, SND_COUNT };
     // Which level the one slider page is adjusting. Three sliders that look identical and
     // behave identically do not want three pages: the page is the control, and this is what
     // it is pointed at.
@@ -726,6 +727,8 @@ namespace {
         lv_label_set_text(s_sndItems[SND_RADAR], b);
         snprintf(b, sizeof(b), "Special alert   %s", host_sound_special() ? "ON" : "OFF");
         lv_label_set_text(s_sndItems[SND_SPECIAL], b);
+        snprintf(b, sizeof(b), "Pet sounds   %s", pet_store::soundOn() ? "ON" : "OFF");
+        lv_label_set_text(s_sndItems[SND_PET], b);
         snprintf(b, sizeof(b), "Clock chime   %s", host_sound_chime() ? "ON" : "OFF");
         lv_label_set_text(s_sndItems[SND_CHIME], b);
         snprintf(b, sizeof(b), "Audio: %s", host_chime_name(host_chime_index()));
@@ -1598,6 +1601,13 @@ void settingsview::onPress() {
             host_sound_set_radar(on);
             refresh_sound();
             if (on) host_sound_preview_beep();
+        } else if (s_sndSel == SND_PET) {
+            // The Pet's chirps (pet_store.cpp). Off by the owner here; silent anyway under mute
+            // and night mode, because they go through audio_play() like every other cue.
+            const bool on = !pet_store::soundOn();
+            pet_store::setSound(on);
+            refresh_sound();
+            if (on) pet_store::previewSound();
         } else if (s_sndSel == SND_SPECIAL) {
             const bool on = !host_sound_special();
             host_sound_set_special(on);

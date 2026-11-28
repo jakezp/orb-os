@@ -97,6 +97,7 @@ namespace app_shell {
         APP_TICKER,
 #endif
         APP_ASSISTANT,    // jakezp fork: voice questions to Dave on the home Mac
+        APP_PET,          // the virtual pet (pet_view.cpp), rules after TamaPoke
         APP_SETTINGS,
         APP_COUNT,
     };

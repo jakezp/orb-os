@@ -33,6 +33,8 @@
 #include "ticker_view.h"
 #include "ticker.h"
 #include "assistant_view.h"
+#include "pet_store.h"     // the Pet: same state and rules as the device, kept in memory here
+#include "pet_view.h"
 #include "app_shell.h"
 #include "app_theme.h"
 #include "theme_select.h"
@@ -701,6 +703,11 @@ static void sim_register_apps(lv_obj_t *radarScreen) {
     app_shell::addLazy("Assistant", assistview::build, assistview::destroy,
                        assistview::onPress, assistview::onTurn, false,
                        assistview::onEnter, assistview::onExit, false);
+    // The Pet, after the Assistant and before Settings, matching main.cpp (APP_PET).
+    pet_store::begin();
+    app_shell::addLazy("Pet", petview::build, petview::destroy,
+                       petview::onPress, petview::onTurn, false,
+                       petview::onEnter, petview::onExit, false);
     app_shell::add(settingsview::screen(), theme_style::names().settings,
                    settingsview::onPress, settingsview::onTurn, true, settingsview::onEnter, settingsview::onExit, false);
     app_shell::verifySlots(settingsview::screen());   // same check the device runs, same reason
@@ -803,6 +810,10 @@ int main(int argc, char **argv) {
     // nothing about the wiring, and the wiring is the whole feature.
     const char *knobShot   = (argc >= 3 && strcmp(argv[1], "--knobshot")   == 0) ? argv[2] : NULL;
     const char *rockShot   = (argc >= 3 && strcmp(argv[1], "--rockshot")   == 0) ? argv[2] : NULL;
+    // --petshot <prefix>: the Pet app in every form it can take (egg, the nine creatures, a
+    // rare colouring, asleep with a mess, sad), one capture each, then exit. The only way to
+    // look at a form that takes the device a day of real care to reach.
+    const char *petShot    = (argc >= 3 && strcmp(argv[1], "--petshot")    == 0) ? argv[2] : NULL;
     // --windshot <prefix>: the wound-down clock and its wind gauge. On hardware this state
     // is reached by waiting out a theme's whole mainspring, which is a day or two, so there
     // is no other way to look at the screen at all. Three frames: the panel as it appears,
@@ -839,7 +850,7 @@ int main(int argc, char **argv) {
     // --newsshot is headless but drives the KNOB, so it needs the full app lineup that only
     // interactive mode registers. It is the one capture that walks the shell rather than
     // putting a single screen up directly.
-    const bool  interactive = !shotPath && !gifPath && !updateShot && !readyShot && !bakeShot && !wifiShot && !knobShot && !windShot && !rockShot;
+    const bool  interactive = !shotPath && !gifPath && !updateShot && !readyShot && !bakeShot && !wifiShot && !knobShot && !windShot && !rockShot && !petShot;
     (void)wxShot;   // live knob/app-shell only outside headless capture
     (void)setShot;
 
@@ -977,7 +988,7 @@ int main(int argc, char **argv) {
     // MOVE, and a screen that moves is usually an app. Without the shell registered the
     // capture could only ever film the radar, which is what it was doing, and SIM_APP had
     // nothing to choose between.
-    if (interactive || wifiShot || knobShot || windShot || rockShot || gifPath) sim_register_apps(radarScreen);   // live app switcher driven by the virtual knob
+    if (interactive || wifiShot || knobShot || windShot || rockShot || petShot || gifPath) sim_register_apps(radarScreen);   // live app switcher driven by the virtual knob
 #if CUSTOM_BOOT_TARGET == 1
     // Set only by the splash push (the clock push clears it, even if a custom
     // splash is still baked in) — so this is genuinely "you just pushed the
@@ -1320,6 +1331,49 @@ int main(int argc, char **argv) {
         const bool iOk = iScrollable ? (iCap1 && iTurnOk && !iCap2)
                                      : (!iCap1 && iTurnOk && !iCap2);
         printf("[selftest] Intel scroll: %s\n", iOk ? "PASS" : "FAIL");
+
+        // ---- the Pet: a turn chooses, a push does it, and the rock still leaves ---------
+        {
+            app_shell::setCaptured(false);
+            if (app_shell::browsing()) press();
+            // This harness's pump() never advances LVGL's tick, so the rock opened above
+            // left input_router draining its "rock tail" for ever, and every later detent was
+            // swallowed (the cause of the jig and switcher FAILs earlier in this run). Let
+            // the tail run out first, the way real time would.
+            lv_tick_inc(1000);
+            pet_store::newEgg();
+            app_shell::selectApp(app_shell::APP_PET); pump();
+            const bool onPet = petview::shown() && !app_shell::captured();
+            printf("[selftest] Pet enter: %s shown=%d captured=%d action=\"%s\" (expect Warm the egg)\n",
+                   app_shell::name(), petview::shown(), app_shell::captured(), petview::selectedAction());
+            for (int i = 0; i < 3; ++i) press();                       // three warms hatch it
+            const bool hatched = !pet::isEgg(pet_store::state());
+            printf("[selftest] Pet: three pushes hatch the egg: %s (%s)\n", hatched ? "yes" : "no",
+                   pet::formName(pet_store::state().line, pet_store::state().stage));
+            const char *first = petview::selectedAction();
+            char firstCopy[32]; snprintf(firstCopy, sizeof(firstCopy), "%s", first);
+            simknob::injectTurn(+1); pump();
+            const bool turned = strcmp(firstCopy, petview::selectedAction()) != 0 && !app_shell::browsing();
+            printf("[selftest] Pet turn: \"%s\" -> \"%s\" browsing=%d\n", firstCopy, petview::selectedAction(),
+                   app_shell::browsing());
+            // Feed: walk to Red berry, push, and the food bar moves.
+            for (int i = 0; i < 12 && strcmp(petview::selectedAction(), "Red berry") != 0; ++i) { simknob::injectTurn(+1); pump(); }
+            pet_store::advance(20, true);                              // make room to eat
+            const uint8_t food0 = pet_store::state().fullness;
+            press();
+            const bool fed = pet_store::state().fullness > food0;
+            printf("[selftest] Pet feed: food %u -> %u, status \"%s\"\n", food0, pet_store::state().fullness,
+                   petview::statusText());
+            // Off screen it keeps living, on the gentle rules.
+            app_shell::selectApp(app_shell::APP_CLOCK); pump();
+            pet_store::loop(petview::shown());
+            pet_store::advance(600, petview::shown());
+            const pet::State &ps = pet_store::state();
+            const bool floored = ps.fullness >= pet::AWAY_FLOOR && !petview::shown();
+            printf("[selftest] Pet away 10 h: food %u (expect >= %u), shown=%d\n", ps.fullness, pet::AWAY_FLOOR,
+                   petview::shown());
+            printf("[selftest] Pet: %s\n", (onPet && hatched && turned && fed && floored) ? "PASS" : "FAIL");
+        }
 
         // ---- the clock reads the time honestly ---------------------------------------
         //
@@ -1916,6 +1970,7 @@ int main(int argc, char **argv) {
             input_router::dispatch((int)kd, pressed);
             input_router::tick();
             poll_updating_overlay(now);
+            pet_store::loop(petview::shown());   // the pet ages on every screen, as on the device
         }
         if (now - lastData >= 1000) {       // simulate a 1 Hz ADS-B poll
             lastData = now;
@@ -2177,6 +2232,40 @@ int main(int argc, char **argv) {
         // Through simknob rather than straight at the router, because the rock is decided in
         // the knob driver from detent timing, and that is the thing under test here.
         static int rockStep = 0;
+        if (petShot && app_shell::count() > 0 && now - start > 3000) {
+            if (app_shell::browsing()) { simknob::injectPress(true, now); simknob::injectPress(false, now); }
+            app_shell::selectApp(app_shell::APP_PET);
+            struct Shot { const char *name; int line, stage; bool rare, sleep, sad; int poops; };
+            static const Shot SHOTS[] = {
+                { "egg", 0, -1, false, false, false, 0 },
+                { "ember0", 0, 0, false, false, false, 0 }, { "ember1", 0, 1, false, false, false, 0 },
+                { "ember2", 0, 2, false, false, false, 0 }, { "moss0", 1, 0, false, false, false, 0 },
+                { "moss1", 1, 1, false, false, false, 0 },  { "moss2", 1, 2, false, false, false, 0 },
+                { "tide0", 2, 0, false, false, false, 0 },  { "tide1", 2, 1, false, false, false, 0 },
+                { "tide2", 2, 2, false, false, false, 0 },  { "rare", 0, 2, true, false, false, 0 },
+                { "asleep", 1, 1, false, true, false, 2 },  { "sad", 2, 0, false, false, true, 3 },
+            };
+            for (const Shot &sh : SHOTS) {
+                pet::State st = pet_store::state();
+                st.ending = pet::END_NONE;
+                st.eggLine = st.line = (uint8_t)sh.line;
+                st.stage = (int8_t)sh.stage;
+                st.eggWarms = 0;
+                st.rare = sh.rare;
+                st.sleeping = sh.sleep;
+                st.poops = (uint8_t)sh.poops;
+                st.fullness = sh.sad ? 12 : 80; st.joy = sh.sad ? 20 : 85; st.energy = 70; st.hygiene = sh.sad ? 30 : 95;
+                st.ageMinutes = sh.stage < 0 ? 0 : (uint32_t)(sh.stage == 0 ? 5 : (sh.stage == 1 ? 15 : 35)) * 60;
+                pet_store::replaceForTest(st);
+                for (int i = 0; i < 6; ++i) { lv_tick_inc(200); lv_timer_handler(); }
+                lv_refr_now(NULL);
+                char path[300];
+                snprintf(path, sizeof(path), "%s-%s.bmp", petShot, sh.name);
+                sim_save_frame(path);
+            }
+            run = false;
+        }
+
         if (rockShot) {
             auto pump = [&]() {
                 const int32_t kd = knob::takeDelta();
