@@ -32,6 +32,7 @@
 #include "intel_view.h"
 #include "ticker_view.h"
 #include "ticker.h"
+#include "assistant_view.h"
 #include "app_shell.h"
 #include "app_theme.h"
 #include "theme_select.h"
@@ -684,6 +685,11 @@ static void sim_register_apps(lv_obj_t *radarScreen) {
     // After the Ticker, matching main.cpp. The selftests below address apps by index, so the
     // two lineups have to stay in the same order or the simulator stops standing in for the
     // device at exactly the moment someone is using it to check one.
+    // The Assistant, before Settings, matching main.cpp (APP_ASSISTANT). The simulator's
+    // engine is a stand-in that says the real one runs on the Orb.
+    app_shell::addLazy("Assistant", assistview::build, assistview::destroy,
+                       assistview::onPress, assistview::onTurn, false,
+                       assistview::onEnter, assistview::onExit, false);
     app_shell::add(settingsview::screen(), theme_style::names().settings,
                    settingsview::onPress, settingsview::onTurn, true, settingsview::onEnter, settingsview::onExit, false);
     app_shell::verifySlots(settingsview::screen());   // same check the device runs, same reason

@@ -53,6 +53,11 @@ int  audio_chime_level();
 // surface as noise or a crash rather than as anything obviously about audio. Bounded, so a
 // wedged task cannot hang the caller.
 void audio_release_pcm(const uint8_t *pcm);
+// Mono 16 kHz 16-bit PCM, played on both channels (a spoken answer). Same ownership rules as
+// audio_play_pcm: the buffer must outlive the playback; free it after audio_release_pcm().
+void audio_play_pcm_mono(const uint8_t *pcm, size_t bytes, bool ignoreMute = false);
+// True while `pcm` is queued or playing.
+bool audio_pcm_playing(const uint8_t *pcm);
 
 // Play raw PCM straight off the SD card, in pieces, without loading it first.
 //

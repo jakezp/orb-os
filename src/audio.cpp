@@ -50,7 +50,9 @@ static SemaphoreHandle_t s_sem = nullptr;
 // by audio_mic_enable() while it rebuilds the I2S driver, so the driver is never torn down
 // under a write or a read.
 static SemaphoreHandle_t s_i2sLock = nullptr;
-static volatile bool     s_micOn = false;    // I2S is in send+receive and the ES7210 is running
+static volatile bool     s_micOn = false;
+static bool              s_micAlways = false;  // I2S receives from boot and the ES7210 never stops
+static bool es7210_setup();    // I2S is in send+receive and the ES7210 is running
 static bool              s_es7210Ready = false;
 
 // Named chime library: real recorded audio baked into flash (see chime_westminster.h),
@@ -238,6 +240,27 @@ static void play_pcm(const uint8_t *data, size_t bytes) {
     }
 }
 
+// The same for MONO 16 kHz PCM (a spoken answer from Dave): each sample goes to both channels
+// as it is written, so a long answer is held at its own size rather than doubled first.
+static volatile bool s_pcmMono = false;
+static void play_pcm_mono(const uint8_t *data, size_t bytes) {
+    if (!s_buf || !data || bytes < 2) return;
+    const uint32_t myGen = s_gen;
+    const float g = (s_vol / 100.0f) * s_trimGain;
+    const int16_t *src = (const int16_t *)data;
+    const size_t total = bytes / 2;
+    size_t i = 0;
+    while (i < total) {
+        if (s_gen != myGen) { i2s_zero_dma_buffer(I2S_PORT); return; }
+        size_t chunk = total - i;
+        if (chunk > WRITE_CHUNK / 2) chunk = WRITE_CHUNK / 2;
+        for (size_t k = 0; k < chunk; ++k) s_buf[2 * k] = s_buf[2 * k + 1] = (int16_t)(src[i + k] * g);
+        size_t bw;
+        i2s_write(I2S_PORT, s_buf, chunk * 2 * sizeof(int16_t), &bw, portMAX_DELAY);
+        i += chunk;
+    }
+}
+
 // Abandon whatever is playing if a newer request has arrived. Called between the pieces of
 // the multi-part cues, which are the only ones long enough for it to matter.
 static bool superseded(uint32_t myGen) {
@@ -312,7 +335,7 @@ static void play_cue(int cue) {
     } else if (cue == 6 || cue == 7) {              // a theme's own sound, from the SD card
         if (s_pcm && s_pcmLen >= 2) {
             s_playingPcm = s_pcm;
-            play_pcm(s_pcm, s_pcmLen);
+            if (s_pcmMono) play_pcm_mono(s_pcm, s_pcmLen); else play_pcm(s_pcm, s_pcmLen);
             s_playingPcm = nullptr;
         }
     } else if (cue == AUDIO_WIND) {
@@ -361,7 +384,14 @@ bool audio_begin() {
     for (uint8_t r : dr) Serial.printf(" %02X=%02X", r, es_read(r));
     Serial.println();
 
-    if (!i2s_setup()) {
+    // Send AND receive from boot, and the ES7210 started once and left running. Rebuilding
+    // the I2S driver per recording (the original design) stopped the clocks the ES7210 runs
+    // on, and from the second recording after a boot on it read zeros or full-scale garbage
+    // (measured 2026-11-28: run 1 RMS 16 in a quiet room, runs 2-3 RMS 1500 with peaks at
+    // +-32768, nobody talking). Receive costs one more set of DMA buffers (~4 KB internal),
+    // and the wake word will want the microphone on all the time anyway.
+    s_micAlways = i2s_setup(true);
+    if (!s_micAlways && !i2s_setup(false)) {
         Serial.println("[audio] I2S init failed");
         s_ok = false;
         return false;
@@ -374,6 +404,7 @@ bool audio_begin() {
     }
     s_sem = xSemaphoreCreateBinary();
     s_i2sLock = xSemaphoreCreateMutex();
+    if (s_micAlways && !es7210_setup()) s_micAlways = false;   // no ADC: the speaker still works
     // 2048, not 4096. Measured with uxTaskGetStackHighWaterMark on the device: this task
     // never came within 3,276 bytes of filling its 4 KB, i.e. it uses about 820 B. The other
     // 3 KB sat reserved in INTERNAL RAM, which is the memory the networking stack starves
@@ -435,6 +466,7 @@ void audio_play_pcm(const uint8_t *pcm, size_t bytes, bool ignoreMute, int trimP
     const float t = (trimPct > 100 ? 100 : trimPct) / 100.0f;
     s_trimGain = t * t;
     s_pcm = pcm; s_pcmLen = bytes;
+    s_pcmMono = false;
     s_cue = ignoreMute ? 7 : 6;
     ++s_gen;
     if (s_sem) xSemaphoreGive(s_sem);
@@ -454,10 +486,25 @@ const char *audio_chime_name(int idx) {
 }
 // Bounded at about a fifth of a second. Long enough for a chunk to finish on any healthy
 // task, short enough that a wedged one cannot hold up the menu somebody is scrolling.
+void audio_play_pcm_mono(const uint8_t *pcm, size_t bytes, bool ignoreMute) {
+    if (!s_ok || (s_muted && !ignoreMute) || !pcm || bytes < 2) return;
+    s_trimGain = 1.0f;
+    s_pcm = pcm; s_pcmLen = bytes;
+    s_pcmMono = true;
+    s_playingPcm = pcm;   // busy from the moment it is queued; the task clears it when done
+    s_cue = ignoreMute ? 7 : 6;
+    ++s_gen;
+    if (s_sem) xSemaphoreGive(s_sem);
+}
+
+bool audio_pcm_playing(const uint8_t *pcm) { return pcm && s_playingPcm == pcm; }
+
 void audio_release_pcm(const uint8_t *pcm) {
     if (!pcm) return;
     ++s_gen;
     for (int i = 0; i < 100 && s_playingPcm == pcm; ++i) delay(2);
+    // Queued but overtaken by a newer sound before the task reached it: nothing holds it.
+    if (s_playingPcm == pcm) s_playingPcm = nullptr;
 }
 
 void audio_play_file(const char *path, bool preview) {
@@ -516,6 +563,20 @@ static bool es7210_setup() {
 bool audio_mic_enable(bool on) {
     if (!s_ok || !s_i2sLock) return false;
     if (on == s_micOn) return true;
+    if (s_micAlways) {
+        // The port is already receiving and the ADC is running: "on" only means start
+        // reading, from now. What the DMA buffered while nobody was listening is stale.
+        if (on && xSemaphoreTake(s_i2sLock, pdMS_TO_TICKS(500)) == pdTRUE) {
+            static int16_t junk[256 * 2];
+            size_t br = 0;
+            for (int i = 0; i < 8; ++i)
+                if (i2s_read(I2S_PORT, junk, sizeof(junk), &br, 0) != ESP_OK || br == 0) break;
+            xSemaphoreGive(s_i2sLock);
+        }
+        s_micOn = on;
+        Serial.printf("[mic] %s\n", on ? "on" : "off");
+        return true;
+    }
     ++s_gen;                                           // ask anything playing to stop
     if (xSemaphoreTake(s_i2sLock, pdMS_TO_TICKS(2000)) != pdTRUE) return false;
     i2s_driver_uninstall(I2S_PORT);

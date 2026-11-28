@@ -96,6 +96,7 @@ namespace app_shell {
 #if !APPS_LAUNCH_ONE
         APP_TICKER,
 #endif
+        APP_ASSISTANT,    // jakezp fork: voice questions to Dave on the home Mac
         APP_SETTINGS,
         APP_COUNT,
     };

@@ -1,0 +1,334 @@
+#include "assistant.h"
+#include <string.h>
+#include <stdio.h>
+
+#if defined(ARDUINO)
+#include <Arduino.h>
+#include <esp_heap_caps.h>
+#include "audio.h"
+#include "dave_link.h"
+
+namespace {
+
+using assistant::Stage;
+
+constexpr int      SR            = 16000;
+constexpr int      MAX_REC_S     = 15;
+constexpr int      FRAME         = 480;                 // 30 ms
+constexpr uint32_t NO_SPEECH_MS  = 6000;                // give up if nothing is said
+constexpr uint32_t END_PAUSE_MS  = 900;                 // a pause this long ends the question
+constexpr int      MIN_SPEECH_MS = 210;
+
+struct Texts { char q[300]; char a[1200]; char status[96]; };
+
+portMUX_TYPE  s_mux = portMUX_INITIALIZER_UNLOCKED;
+volatile Stage s_stage = Stage::Unpaired;
+volatile int   s_level = 0;
+volatile uint32_t s_version = 1;
+volatile bool  s_stop = false;          // end the recording / stop speaking
+volatile bool  s_open = false;
+float          s_maxRms = 0;            // loudest 30 ms frame of the last recording, for the log
+bool           s_fresh = true;          // next question starts a new conversation
+Texts         *s_t = nullptr;            // PSRAM
+TaskHandle_t   s_task = nullptr;
+enum class Cmd : uint8_t { None, Listen, Ping };
+volatile Cmd   s_cmd = Cmd::None;
+
+// Providers Dave offers, as it names them, and what the screen calls them.
+struct Provider { const char *id; const char *name; };
+const Provider ALL[] = { { "antigravity", "Gemini" }, { "chatgpt", "ChatGPT" }, { "claude", "Claude" } };
+bool s_has[3] = { true, true, false };
+int  s_provider = 0;
+
+void bump() { ++s_version; }
+void set_stage(Stage st) { s_stage = st; bump(); }
+void set_text(char *dst, size_t cap, const char *src) {
+    portENTER_CRITICAL(&s_mux);
+    snprintf(dst, cap, "%s", src ? src : "");
+    portEXIT_CRITICAL(&s_mux);
+    bump();
+}
+void status(const char *fmt, ...) {
+    char b[sizeof(Texts::status)];
+    va_list a; va_start(a, fmt); vsnprintf(b, sizeof(b), fmt, a); va_end(a);
+    set_text(s_t->status, sizeof(s_t->status), b);
+}
+void fail(const char *msg) { status("%s", msg); set_stage(Stage::Error); Serial.printf("[assist] %s\n", msg); }
+
+uint8_t *ps(size_t n) { return (uint8_t *)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
+
+// A JSON string field, unescaped, with the typographic characters the fonts lack folded to
+// ASCII (Dave's models like curly quotes and dashes). Enough JSON for Dave's flat replies.
+bool json_text(const uint8_t *body, size_t len, const char *key, char *out, size_t cap) {
+    char pat[32]; snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char *b = (const char *)body, *end = b + len;
+    const size_t pl = strlen(pat);
+    for (const char *p = b; p + pl <= end; ++p) {
+        if (memcmp(p, pat, pl)) continue;
+        p += pl;
+        size_t n = 0;
+        auto put = [&](const char *s) { while (*s && n + 1 < cap) out[n++] = *s++; };
+        while (p < end && *p != '"' && n + 1 < cap) {
+            unsigned c = (unsigned char)*p;
+            if (c == '\\' && p + 1 < end) {
+                const char e = p[1]; p += 2;
+                if (e == 'u' && p + 4 <= end) {
+                    char h[5] = { p[0], p[1], p[2], p[3], 0 }; p += 4;
+                    const unsigned u = (unsigned)strtoul(h, nullptr, 16);
+                    if (u < 0x80) { char s[2] = { (char)u, 0 }; put(s); }
+                    else if (u == 0x2018 || u == 0x2019) put("'");
+                    else if (u == 0x201C || u == 0x201D) put("\"");
+                    else if (u == 0x2013 || u == 0x2014) put("-");
+                    else if (u == 0x2026) put("...");
+                    else if (u == 0x00B0) put(" deg");
+                    else put("?");
+                } else { char s[2] = { e == 'n' ? ' ' : e == 't' ? ' ' : e, 0 }; put(s); }
+                continue;
+            }
+            // Raw UTF-8 (JSONSerialization does not escape it): the common three-byte marks.
+            if (c == 0xE2 && p + 2 < end && (unsigned char)p[1] == 0x80) {
+                const unsigned t = (unsigned char)p[2];
+                p += 3;
+                if (t == 0x98 || t == 0x99) put("'");
+                else if (t == 0x9C || t == 0x9D) put("\"");
+                else if (t == 0x93 || t == 0x94) put("-");
+                else if (t == 0xA6) put("...");
+                else put("?");
+                continue;
+            }
+            if (c >= 0x80) {                                 // other non-ASCII: skip the sequence
+                int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+                p += 1 + extra;
+                put("?");
+                continue;
+            }
+            out[n++] = *p++;
+        }
+        out[n] = '\0';
+        return true;
+    }
+    return false;
+}
+
+void parse_providers(const uint8_t *body, size_t len) {
+    const char *b = (const char *)body;
+    for (int i = 0; i < 3; ++i) {
+        char pat[24]; snprintf(pat, sizeof(pat), "\"%s\"", ALL[i].id);
+        s_has[i] = false;
+        for (size_t k = 0; k + strlen(pat) <= len; ++k) if (!memcmp(b + k, pat, strlen(pat))) { s_has[i] = true; break; }
+    }
+    char def[24] = "";
+    if (json_text(body, len, "provider", def, sizeof(def)))
+        for (int i = 0; i < 3; ++i) if (!strcmp(def, ALL[i].id) && s_has[i]) s_provider = i;
+    if (!s_has[s_provider]) for (int i = 0; i < 3; ++i) if (s_has[i]) { s_provider = i; break; }
+    bump();
+}
+
+void le(uint8_t *h, int off, uint32_t v, int n) { for (int i = 0; i < n; ++i) h[off + i] = (v >> (8 * i)) & 0xff; }
+
+// ---- one question, start to finish ----
+void run_question() {
+    const int cap = SR * MAX_REC_S;
+    uint8_t *wav = ps(44 + (size_t)cap * 2);
+    if (!wav) { fail("Not enough memory to listen."); return; }
+    int16_t *pcm = (int16_t *)(wav + 44);
+    if (!audio_mic_enable(true)) { heap_caps_free(wav); fail("The microphone didn't start."); return; }
+    set_stage(Stage::Listening);
+    status("Listening...");
+    set_text(s_t->q, sizeof(s_t->q), "");
+    set_text(s_t->a, sizeof(s_t->a), "");
+    s_stop = false;
+
+    // Voice activity: an adaptive floor from the quiet frames, speech well above it.
+    s_maxRms = 0;
+    float floor = 0; int frames = 0;
+    bool spoke = false; uint32_t speechMs = 0, quietMs = 0, elapsed = 0;
+    int got = 0;
+    while (got + FRAME <= cap && !s_stop && s_open) {
+        const int n = audio_mic_read(pcm + got, FRAME, 200);
+        if (n <= 0) continue;
+        double sum = 0;
+        for (int i = 0; i < n; ++i) sum += (double)pcm[got + i] * pcm[got + i];
+        const float rms = sqrtf((float)(sum / n));
+        if (rms > s_maxRms) s_maxRms = rms;
+        got += n; elapsed += 30;
+        if (frames < 8) { floor = frames ? (floor * frames + rms) / (frames + 1) : rms; ++frames; }
+        else if (!spoke || rms < floor * 2) floor = floor * 0.97f + rms * 0.03f;
+        // Tuned 2026-11-28 on the Orb at 30 dB: a quiet room floors at 20-60 RMS, a person at
+        // 30 cm reaches 1000+, a laptop speaker across the desk only 300-850. 3.5x the floor
+        // (never under 150) catches the quiet one without the room tripping it.
+        const float threshold = fmaxf(floor * 3.5f, 150.0f);
+        s_level = (int)fminf(100.0f, rms / 30.0f);
+        bump();
+        if (rms > threshold) { speechMs += 30; quietMs = 0; if (speechMs >= MIN_SPEECH_MS) spoke = true; }
+        else if (spoke) { quietMs += 30; if (quietMs >= END_PAUSE_MS) break; }
+        if (!spoke && elapsed >= NO_SPEECH_MS) break;
+    }
+    audio_mic_enable(false);
+    s_level = 0;
+    Serial.printf("[assist] heard %d samples, loudest frame %.0f, floor %.0f, speech %lu ms, %s\n",
+                  got, s_maxRms, floor, (unsigned long)speechMs, spoke ? "spoke" : "silent");
+    if (!s_open) { heap_caps_free(wav); return; }
+    if (!spoke && !s_stop) { heap_caps_free(wav); fail("I didn't hear anything. Push to try again."); return; }
+
+    // WAV header in front of the samples, then off to Dave.
+    memcpy(wav, "RIFF", 4); le(wav, 4, 36 + got * 2, 4); memcpy(wav + 8, "WAVEfmt ", 8);
+    le(wav, 16, 16, 4); le(wav, 20, 1, 2); le(wav, 22, 1, 2); le(wav, 24, SR, 4); le(wav, 28, SR * 2, 4);
+    le(wav, 32, 2, 2); le(wav, 34, 16, 2); memcpy(wav + 36, "data", 4); le(wav, 40, got * 2, 4);
+    set_stage(Stage::Thinking);
+    status("Thinking...");
+    char target[64];
+    snprintf(target, sizeof(target), "/orb/v1/ask?provider=%s%s", ALL[s_provider].id, s_fresh ? "&new=1" : "");
+    uint8_t *reply = nullptr; size_t rlen = 0;
+    const uint32_t t0 = millis();
+    const int st = dave_link::request("POST", target, wav, 44 + (size_t)got * 2, "audio/wav", &reply, &rlen, 90000);
+    heap_caps_free(wav);
+    Serial.printf("[assist] %d after %lu ms\n", st, (unsigned long)(millis() - t0));
+    if (!s_open) { dave_link::release(reply); return; }
+    char q[sizeof(Texts::q)] = "", a[sizeof(Texts::a)] = "", err[160] = "", clip[24] = "";
+    if (reply) {
+        json_text(reply, rlen, "question", q, sizeof(q));
+        json_text(reply, rlen, "answer", a, sizeof(a));
+        json_text(reply, rlen, "error", err, sizeof(err));
+        json_text(reply, rlen, "audio", clip, sizeof(clip));
+    }
+    dave_link::release(reply);
+    if (q[0]) set_text(s_t->q, sizeof(s_t->q), q);
+    if (st == 422) { fail("I didn't catch that. Push to try again."); return; }
+    if (st == -401) { fail("Dave doesn't know this Orb any more. Push to pair again."); dave_link::forget(); set_stage(Stage::Unpaired); return; }
+    if (st < 0) { fail(dave_link::lastError()[0] ? dave_link::lastError() : "Can't reach Dave."); return; }
+    if (st != 200) { fail(err[0] ? err : "Dave couldn't answer."); return; }
+    s_fresh = false;
+    set_text(s_t->a, sizeof(s_t->a), a);
+    if (!clip[0]) { status(""); set_stage(Stage::Answered); return; }
+
+    // The spoken answer: mono PCM, played as it is, then freed.
+    char path[48]; snprintf(path, sizeof(path), "/orb/v1/audio/%s", clip);
+    uint8_t *voice = nullptr; size_t vlen = 0;
+    const int vs = dave_link::request("GET", path, nullptr, 0, nullptr, &voice, &vlen, 30000);
+    if (vs != 200 || !voice || vlen < 2) { dave_link::release(voice); status(""); set_stage(Stage::Answered); return; }
+    set_stage(Stage::Speaking);
+    status("");
+    s_stop = false;
+    Serial.printf("[assist] heard %u chars, answer %u chars, speaking %.1f s\n", (unsigned)strlen(q),
+                  (unsigned)strlen(a), vlen / 32000.0f);
+    audio_play_pcm_mono(voice, vlen, true);
+    const uint32_t until = millis() + (uint32_t)(vlen / 32) + 3000;   // its length plus a margin
+    while (audio_pcm_playing(voice) && !s_stop && s_open && millis() < until) vTaskDelay(pdMS_TO_TICKS(50));
+    audio_release_pcm(voice);
+    dave_link::release(voice);
+    if (s_open) set_stage(Stage::Answered);
+}
+
+void worker(void *) {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        const Cmd c = s_cmd;
+        s_cmd = Cmd::None;
+        if (c == Cmd::Ping) {
+            uint8_t *r = nullptr; size_t n = 0;
+            int st = dave_link::request("GET", "/orb/v1/ping", nullptr, 0, nullptr, &r, &n, 6000);
+            // The first connection after the WiFi comes up can stall; one more try before
+            // telling anyone Dave is away.
+            if (st < 0 && st != -401) { dave_link::release(r); r = nullptr; vTaskDelay(pdMS_TO_TICKS(500));
+                                        st = dave_link::request("GET", "/orb/v1/ping", nullptr, 0, nullptr, &r, &n, 6000); }
+            if (st == 200 && r) parse_providers(r, n);
+            else if (st == -401) { dave_link::forget(); set_stage(Stage::Unpaired); status("Push to pair with Dave."); }
+            else if (s_stage == Stage::Idle) status("Dave isn't answering right now.");
+            dave_link::release(r);
+        } else if (c == Cmd::Listen) {
+            run_question();
+        }
+    }
+}
+
+void command(Cmd c) {
+    if (!s_task) return;
+    s_cmd = c;
+    xTaskNotifyGive(s_task);
+}
+
+void resolve_stage() {
+    // Called from the screen's timer via stage(): follow dave_link while pairing.
+    if (s_stage == Stage::Pairing) {
+        const auto st = dave_link::state();
+        if (st == dave_link::State::Paired) { set_stage(Stage::Idle); status("Push or tap, then ask."); command(Cmd::Ping); }
+        else if (st == dave_link::State::Failed) { fail(dave_link::lastError()); s_stage = Stage::Unpaired; bump(); }
+    }
+}
+
+}  // namespace
+
+void assistant::open() {
+    if (!s_t) { s_t = (Texts *)ps(sizeof(Texts)); if (s_t) memset(s_t, 0, sizeof(Texts)); }
+    if (!s_t) return;
+    if (!s_task) xTaskCreatePinnedToCore(worker, "assist", 8192, nullptr, 1, &s_task, 0);
+    s_open = true;
+    s_fresh = true;
+    set_text(s_t->q, sizeof(s_t->q), "");
+    set_text(s_t->a, sizeof(s_t->a), "");
+    if (dave_link::paired()) { set_stage(Stage::Idle); status("Push or tap, then ask."); command(Cmd::Ping); }
+    else { set_stage(Stage::Unpaired); status("Push to pair with Dave."); }
+}
+
+void assistant::close() {
+    s_open = false;
+    s_stop = true;
+}
+
+void assistant::press() {
+    if (!s_t) return;
+    switch (s_stage) {
+    case Stage::Unpaired:
+        if (dave_link::startPairing("Orb")) { set_stage(Stage::Pairing); status("Looking for Dave..."); }
+        break;
+    case Stage::Pairing: break;
+    case Stage::Listening: s_stop = true; break;            // done talking
+    case Stage::Thinking: break;                            // it is on its way
+    case Stage::Speaking: s_stop = true; break;             // that's enough
+    case Stage::Idle: case Stage::Answered: case Stage::Error:
+        if (!dave_link::paired()) { set_stage(Stage::Unpaired); status("Push to pair with Dave."); break; }
+        if (s_cmd == Cmd::None) command(Cmd::Listen);
+        break;
+    }
+}
+
+void assistant::turn(int dir) {
+    if (s_stage != Stage::Idle && s_stage != Stage::Answered && s_stage != Stage::Error) return;
+    for (int k = 0; k < 3; ++k) {
+        s_provider = (s_provider + (dir > 0 ? 1 : 2)) % 3;
+        if (s_has[s_provider]) break;
+    }
+    s_fresh = true;   // a different model has not heard the conversation so far
+    if (s_t) status("Ask %s.", ALL[s_provider].name);
+}
+
+assistant::Stage assistant::stage() { resolve_stage(); return s_stage; }
+int assistant::level() { return s_level; }
+const char *assistant::providerName() { return ALL[s_provider].name; }
+uint32_t assistant::version() { return s_version; }
+void assistant::texts(char *q, size_t qn, char *a, size_t an, char *st, size_t sn) {
+    if (!s_t) { if (qn) q[0] = 0; if (an) a[0] = 0; if (sn) st[0] = 0; return; }
+    portENTER_CRITICAL(&s_mux);
+    snprintf(q, qn, "%s", s_t->q); snprintf(a, an, "%s", s_t->a); snprintf(st, sn, "%s", s_t->status);
+    portEXIT_CRITICAL(&s_mux);
+}
+
+#else   // the simulator: a screen that explains itself
+
+namespace { uint32_t s_v = 1; }
+void assistant::open() { ++s_v; }
+void assistant::close() {}
+void assistant::press() {}
+void assistant::turn(int) {}
+assistant::Stage assistant::stage() { return Stage::Error; }
+int assistant::level() { return 0; }
+const char *assistant::providerName() { return "Gemini"; }
+uint32_t assistant::version() { return s_v; }
+void assistant::texts(char *q, size_t qn, char *a, size_t an, char *st, size_t sn) {
+    if (qn) q[0] = 0;
+    if (an) a[0] = 0;
+    snprintf(st, sn, "%s", "The Assistant talks to Dave on the Orb itself.");
+}
+
+#endif

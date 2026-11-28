@@ -14,6 +14,8 @@
 #include <mbedtls/md.h>
 #include <mbedtls/sha256.h>
 #include <time.h>
+#include <errno.h>
+#include <lwip/sockets.h>
 
 namespace {
 
@@ -198,10 +200,24 @@ Reply http(const char *method, const char *target, const char *extraHeaders,
         "%s %s HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\nContent-Type: %s\r\nContent-Length: %u\r\n%s\r\n",
         method, target, s_host, s_port, ctype ? ctype : "application/json", (unsigned)len, extraHeaders ? extraHeaders : "");
     c.write((const uint8_t *)head, hl);
-    for (size_t off = 0; off < len; ) {           // big bodies (a recording) go in pieces
-        const size_t n = c.write(body + off, (len - off) > 4096 ? 4096 : (len - off));
-        if (n == 0) { r.status = -4; return r; }
-        off += n;
+    // The body (a recording can be 300 KB) goes straight to the socket in segment-sized
+    // pieces. WiFiClient::write closes the connection on any error but EAGAIN, and an ESP32
+    // short of internal RAM answers ENOMEM while the WiFi driver's buffers drain: that killed
+    // the first real upload at 44 s. Here both mean "wait a moment", up to 8 s of no progress.
+    const int fd = c.fd();
+    uint32_t progress = millis();
+    for (size_t off = 0; off < len; ) {
+        const size_t want = (len - off) > 1460 ? 1460 : (len - off);
+        const int n = send(fd, body + off, want, MSG_DONTWAIT);
+        if (n > 0) { off += (size_t)n; progress = millis(); continue; }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOMEM) && millis() - progress < 8000) {
+            vTaskDelay(pdMS_TO_TICKS(errno == ENOMEM ? 20 : 3));
+            continue;
+        }
+        Serial.printf("[dave] send stopped at %u/%u bytes (errno %d, internal free %u)\n", (unsigned)off,
+                      (unsigned)len, errno, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        r.status = -4;
+        return r;
     }
     const uint32_t until = millis() + timeoutMs;
     String line;

@@ -50,6 +50,7 @@
 #include "touch_input.h"             // touchscreen gestures, routed as knob input
 #include "web_auth.h"                // who may change this Orb over WiFi
 #include "dave_link.h"               // pairing and signed requests to Dave on the home Mac
+#include "assistant_view.h"          // the Assistant app: ask Dave by voice
 #include "app_shell.h"               // "channel changer": knob flips between apps
 #include "input_router.h"            // shared knob->app_shell routing (device + sim)
 #include "diag_log.h"                // RTC-memory event ring buffer, survives a reboot
@@ -3002,6 +3003,11 @@ void setup() {
     // measured 2026-10-06 — for the screen reached least often, and internal RAM is the
     // pool that runs out (docs/memory.md). app_shell keeps it resident afterwards under
     // RESIDENT_CACHE, so coming straight back to it costs no rebuild.
+    // The Assistant (jakezp fork): push or tap to ask Dave, turn to switch provider. Lazy, so
+    // nothing is built until it is first opened; its work runs on its own core-0 task.
+    app_shell::addLazy("Assistant", assistview::build, assistview::destroy,
+                       assistview::onPress, assistview::onTurn, false,
+                       assistview::onEnter, assistview::onExit, false);
     app_shell::addLazy(theme_style::names().settings,
                        settingsview::build, settingsview::destroy,
                        settingsview::onPress, settingsview::onTurn,
