@@ -386,8 +386,20 @@ lv_obj_t *petview::build() {
     return s_screen;
 }
 
+// Give back the timer and the art. Not onExit(): app_shell evicts a screen that is not shown,
+// and a goodbye started from the web while it was off screen must still wait to be seen.
+static void release_art() {
+    s_shown = false;
+    if (s_timer) { lv_timer_del(s_timer); s_timer = nullptr; }
+    if (s_canvas) {
+        lv_obj_add_flag(s_canvas, LV_OBJ_FLAG_HIDDEN);
+        lv_canvas_set_buffer(s_canvas, s_dummy, 1, 1, LV_IMG_CF_TRUE_COLOR);
+    }
+    if (s_buf) { heap_caps_free(s_buf); s_buf = nullptr; }
+}
+
 void petview::destroy() {
-    onExit();
+    release_art();
     if (s_screen) { lv_obj_del(s_screen); s_screen = nullptr; }
     s_title = s_sub = s_canvas = s_action = s_dot = s_pos = s_status = nullptr;
     for (int i = 0; i < 4; ++i) s_bar[i] = s_barLbl[i] = nullptr;
@@ -412,15 +424,11 @@ void petview::onEnter() {
 }
 
 void petview::onExit() {
-    s_shown = false;
-    if (s_timer) { lv_timer_del(s_timer); s_timer = nullptr; }
-    // Leaving mid-goodbye: it is over, not paused. The next egg is waiting on return.
-    if (pet_store::state().ending != pet::END_NONE) { pet_store::finishEnding(); s_endStart = 0; }
-    if (s_canvas) {
-        lv_obj_add_flag(s_canvas, LV_OBJ_FLAG_HIDDEN);
-        lv_canvas_set_buffer(s_canvas, s_dummy, 1, 1, LV_IMG_CF_TRUE_COLOR);
-    }
-    if (s_buf) { heap_caps_free(s_buf); s_buf = nullptr; }
+    // Leaving mid-goodbye: it has been seen, so it is over rather than paused. The next egg
+    // is waiting on return.
+    if (s_endStart && pet_store::state().ending != pet::END_NONE) pet_store::finishEnding();
+    s_endStart = 0;
+    release_art();
 }
 
 void petview::onPress() {
