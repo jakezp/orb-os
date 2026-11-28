@@ -26,6 +26,10 @@
 #include <esp_heap_caps.h> // heap_caps_get_info for the "mem" command
 #include "lv_psram_alloc.h" // ?orb mem: what the LVGL allocator holds in internal RAM
 #include "radar_view.h"  // debugHideLayer for the "layer" command
+#ifdef ARDUINO
+#include "dave_link.h"   // ?orb dave ...: pairing and a signed ping over the cable
+#include "audio.h"       // ?orb mic: the microphone level
+#endif
 void host_set_poll_override(uint32_t ms);   // main.cpp
 void host_location_reset();                 // main.cpp
 void host_set_location_from_studio(const char *name, double lat, double lon,
@@ -922,6 +926,64 @@ void cmd_put_done() {
     out_send();
 }
 
+// Dave over the cable. The USB link is already trusted (it is how Studio installs designs),
+// so these need no web session: "dave" (status), "dave host 192.168.1.139:8790", "dave pair",
+// "dave ping", "dave forget". Pairing and ping run on dave_link's worker; ask "dave" again
+// for the outcome.
+void cmd_dave(const char *arg) {
+#ifdef ARDUINO
+    static const char *names[] = { "unpaired", "finding", "waiting", "paired", "failed" };
+    const char *sub = arg ? arg : "";
+    bool ok = true;
+    if (!strncmp(sub, "host ", 5)) ok = dave_link::setHost(sub + 5);
+    else if (!strcmp(sub, "pair")) ok = dave_link::startPairing("Orb");
+    else if (!strcmp(sub, "ping")) ok = dave_link::ping();
+    else if (!strcmp(sub, "forget")) dave_link::forget();
+    else if (*sub) { reply_error("dave: host <ip:port> | pair | ping | forget"); return; }
+    out_reset();
+    out_fmt("{\"ok\":%s,\"state\":\"%s\",\"paired\":%s,\"code\":", ok ? "true" : "false",
+            names[(int)dave_link::state()], dave_link::paired() ? "true" : "false");
+    out_json_string(dave_link::code());
+    out_str(",\"host\":"); out_json_string(dave_link::host());
+    out_str(",\"error\":"); out_json_string(dave_link::lastError());
+    out_str(",\"ping\":"); out_json_string(dave_link::lastPing());
+    out_str("}");
+    out_send();
+#else
+    reply_error("device only");
+#endif
+}
+
+// "mic [ms]": record the room (default 3000 ms) and report its level. Blocks the loop meanwhile.
+void cmd_mic(const char *arg) {
+#ifdef ARDUINO
+    const int ms = constrain(arg && *arg ? atoi(arg) : 3000, 200, 10000);
+    const int want = 16 * ms;
+    int16_t *pcm = (int16_t *)heap_caps_malloc((size_t)want * 2, MALLOC_CAP_SPIRAM);
+    if (!pcm) { reply_error("no memory"); return; }
+    if (!audio_mic_enable(true)) { heap_caps_free(pcm); reply_error("mic did not start"); return; }
+    int got = 0;
+    const uint32_t until = millis() + ms + 1500;
+    while (got < want && millis() < until) got += audio_mic_read(pcm + got, want - got > 512 ? 512 : want - got, 200);
+    audio_mic_enable(false);
+    double sum = 0; int peak = 0; long dc = 0;
+    for (int i = 0; i < got; ++i) { sum += (double)pcm[i] * pcm[i]; peak = max(peak, abs((int)pcm[i])); dc += pcm[i]; }
+    // Loudest 100 ms window: speech shows up here even when the average is dragged down by pauses.
+    double loud = 0;
+    for (int w = 0; w + 1600 <= got; w += 800) {
+        double ws = 0; for (int i = w; i < w + 1600; ++i) ws += (double)pcm[i] * pcm[i];
+        loud = max(loud, sqrt(ws / 1600));
+    }
+    heap_caps_free(pcm);
+    out_reset();
+    out_fmt("{\"ok\":true,\"samples\":%d,\"rms\":%d,\"loudest100ms\":%d,\"peak\":%d,\"dc\":%ld}",
+            got, (int)sqrt(got ? sum / got : 0), (int)loud, peak, got ? dc / got : 0);
+    out_send();
+#else
+    reply_error("device only");
+#endif
+}
+
 void dispatch(char *line) {
     // Split the verb from the rest. Only one argument is ever needed, so the remainder is
     // taken whole rather than tokenised further: a slug never contains a space, and if one
@@ -969,6 +1031,8 @@ void dispatch(char *line) {
     else if (!strcmp(line, "handover"))  cmd_handover();
     else if (!strcmp(line, "sync"))      cmd_sync();
     else if (!strcmp(line, "sync-status")) cmd_sync_status();
+    else if (!strcmp(line, "dave"))      cmd_dave(arg);
+    else if (!strcmp(line, "mic"))       cmd_mic(arg);
     else                                 reply_error("unknown command");
 }
 
