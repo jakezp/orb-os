@@ -243,6 +243,7 @@ static void play_pcm(const uint8_t *data, size_t bytes) {
 // The same for MONO 16 kHz PCM (a spoken answer from Dave): each sample goes to both channels
 // as it is written, so a long answer is held at its own size rather than doubled first.
 static volatile bool s_pcmMono = false;
+static volatile int  s_voiceLevel = -1;    // spoken answers: their own level, or -1 for the device volume
 static void play_pcm_mono(const uint8_t *data, size_t bytes) {
     if (!s_buf || !data || bytes < 2) return;
     const uint32_t myGen = s_gen;
@@ -254,7 +255,7 @@ static void play_pcm_mono(const uint8_t *data, size_t bytes) {
         size_t chunk = total - i;
         if (chunk > WRITE_CHUNK / 2) chunk = WRITE_CHUNK / 2;
         // Read per chunk, so turning the knob while it talks changes this answer, not the next.
-        const float g = (s_vol / 100.0f) * s_trimGain;
+        const float g = ((s_voiceLevel >= 0 ? s_voiceLevel : s_vol) / 100.0f) * s_trimGain;
         for (size_t k = 0; k < chunk; ++k) s_buf[2 * k] = s_buf[2 * k + 1] = (int16_t)(src[i + k] * g);
         size_t bw;
         i2s_write(I2S_PORT, s_buf, chunk * 2 * sizeof(int16_t), &bw, portMAX_DELAY);
@@ -499,6 +500,8 @@ void audio_play_pcm_mono(const uint8_t *pcm, size_t bytes, bool ignoreMute) {
 }
 
 bool audio_pcm_playing(const uint8_t *pcm) { return pcm && s_playingPcm == pcm; }
+
+void audio_set_voice_level(int pct) { s_voiceLevel = pct < 0 ? -1 : (pct > 100 ? 100 : pct); }
 
 void audio_release_pcm(const uint8_t *pcm) {
     if (!pcm) return;

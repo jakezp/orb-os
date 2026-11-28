@@ -8,8 +8,7 @@
 #include "audio.h"
 #include "dave_link.h"
 
-int  host_get_volume();                     // main.cpp, the same volume Settings sets
-void host_set_volume(int v, bool save);
+#include <Preferences.h>
 
 namespace {
 
@@ -33,6 +32,7 @@ volatile bool  s_open = false;
 float          s_maxRms = 0;            // loudest 30 ms frame of the last recording, for the log
 bool           s_fresh = true;          // next question starts a new conversation
 volatile bool  s_volChanged = false;    // turned while speaking: saved once the answer ends
+volatile int   s_voiceVol = 100;        // spoken answers' own volume (NVS "avol"), not the alert volume
 Texts         *s_t = nullptr;            // PSRAM
 TaskHandle_t   s_task = nullptr;
 enum class Cmd : uint8_t { None, Listen, Ping };
@@ -114,6 +114,18 @@ bool json_text(const uint8_t *body, size_t len, const char *key, char *out, size
     return false;
 }
 
+int json_int(const uint8_t *body, size_t len, const char *key) {
+    char pat[32]; snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const size_t pl = strlen(pat);
+    for (size_t k = 0; k + pl < len; ++k)
+        if (!memcmp(body + k, pat, pl)) return atoi((const char *)body + k + pl);
+    return 0;
+}
+
+void save_voice_volume() {
+    Preferences p; p.begin("capsuleradar", false); p.putInt("avol", s_voiceVol); p.end();
+}
+
 void parse_providers(const uint8_t *body, size_t len) {
     const char *b = (const char *)body;
     for (int i = 0; i < 3; ++i) {
@@ -190,11 +202,13 @@ void run_question() {
     Serial.printf("[assist] %d after %lu ms\n", st, (unsigned long)(millis() - t0));
     if (!s_open) { dave_link::release(reply); return; }
     char q[sizeof(Texts::q)] = "", a[sizeof(Texts::a)] = "", err[160] = "", clip[24] = "";
+    int reply_parts = 0;
     if (reply) {
         json_text(reply, rlen, "question", q, sizeof(q));
         json_text(reply, rlen, "answer", a, sizeof(a));
         json_text(reply, rlen, "error", err, sizeof(err));
         json_text(reply, rlen, "audio", clip, sizeof(clip));
+        reply_parts = json_int(reply, rlen, "parts");
     }
     dave_link::release(reply);
     if (q[0]) set_text(s_t->q, sizeof(s_t->q), q);
@@ -206,22 +220,42 @@ void run_question() {
     set_text(s_t->a, sizeof(s_t->a), a);
     if (!clip[0]) { status(""); set_stage(Stage::Answered); return; }
 
-    // The spoken answer: mono PCM, played as it is, then freed.
-    char path[48]; snprintf(path, sizeof(path), "/orb/v1/audio/%s", clip);
-    uint8_t *voice = nullptr; size_t vlen = 0;
-    const int vs = dave_link::request("GET", path, nullptr, 0, nullptr, &voice, &vlen, 30000);
-    if (vs != 200 || !voice || vlen < 2) { dave_link::release(voice); status(""); set_stage(Stage::Answered); return; }
+    // The spoken answer, a sentence at a time: part k plays while part k+1 is fetched, so the
+    // Orb starts talking as soon as Dave has voiced the first sentence. An older Dave sends one
+    // clip with no "parts" count.
+    const int parts = reply_parts;
+    auto fetch = [&](int k, uint8_t **buf, size_t *n) -> bool {
+        char path[64];
+        if (parts > 0) snprintf(path, sizeof(path), "/orb/v1/audio/%s/%d", clip, k);
+        else snprintf(path, sizeof(path), "/orb/v1/audio/%s", clip);
+        const int vs = dave_link::request("GET", path, nullptr, 0, nullptr, buf, n, 50000);
+        if (vs == 200 && *buf && *n >= 2) return true;
+        dave_link::release(*buf); *buf = nullptr; *n = 0;
+        Serial.printf("[assist] voice part %d: %d\n", k, vs);
+        return false;
+    };
+    const int total = parts > 0 ? parts : 1;
+    uint8_t *cur = nullptr, *next = nullptr; size_t curLen = 0, nextLen = 0;
+    const uint32_t tv = millis();
+    if (!fetch(0, &cur, &curLen)) { status(""); set_stage(Stage::Answered); return; }
+    Serial.printf("[assist] first voice part after %lu ms; %d part(s)\n", (unsigned long)(millis() - tv), total);
     set_stage(Stage::Speaking);
     status("");
     s_stop = false;
-    Serial.printf("[assist] heard %u chars, answer %u chars, speaking %.1f s\n", (unsigned)strlen(q),
-                  (unsigned)strlen(a), vlen / 32000.0f);
-    audio_play_pcm_mono(voice, vlen, true);
-    const uint32_t until = millis() + (uint32_t)(vlen / 32) + 3000;   // its length plus a margin
-    while (audio_pcm_playing(voice) && !s_stop && s_open && millis() < until) vTaskDelay(pdMS_TO_TICKS(50));
-    audio_release_pcm(voice);
-    dave_link::release(voice);
-    if (s_volChanged) { s_volChanged = false; host_set_volume(host_get_volume(), true); }
+    audio_set_voice_level(s_voiceVol);
+    for (int k = 0; k < total && cur; ++k) {
+        audio_play_pcm_mono(cur, curLen, true);
+        if (k + 1 < total && !s_stop) fetch(k + 1, &next, &nextLen);    // while this one plays
+        const uint32_t until = millis() + (uint32_t)(curLen / 32) + 3000;
+        while (audio_pcm_playing(cur) && !s_stop && s_open && millis() < until) vTaskDelay(pdMS_TO_TICKS(20));
+        audio_release_pcm(cur);
+        dave_link::release(cur);
+        cur = next; curLen = nextLen; next = nullptr; nextLen = 0;
+        if (s_stop || !s_open) break;
+    }
+    dave_link::release(cur);
+    audio_set_voice_level(-1);
+    if (s_volChanged) { s_volChanged = false; save_voice_volume(); }
     if (s_open) set_stage(Stage::Answered);
 }
 
@@ -270,6 +304,7 @@ void assistant::open() {
     if (!s_task) xTaskCreatePinnedToCore(worker, "assist", 8192, nullptr, 1, &s_task, 0);
     s_open = true;
     s_fresh = true;
+    { Preferences p; p.begin("capsuleradar", true); s_voiceVol = p.getInt("avol", 100); p.end(); }
     set_text(s_t->q, sizeof(s_t->q), "");
     set_text(s_t->a, sizeof(s_t->a), "");
     if (dave_link::paired()) { set_stage(Stage::Idle); status("Push or tap, then ask."); command(Cmd::Ping); }
@@ -301,10 +336,11 @@ void assistant::press() {
 void assistant::turn(int dir) {
     // While it talks, the knob is a volume knob, like a radio's.
     if (s_stage == Stage::Speaking) {
-        const int v = host_get_volume() + (dir > 0 ? 5 : -5);
-        host_set_volume(v < 0 ? 0 : v > 100 ? 100 : v, false);
+        const int v = s_voiceVol + (dir > 0 ? 5 : -5);
+        s_voiceVol = v < 5 ? 5 : v > 100 ? 100 : v;
+        audio_set_voice_level(s_voiceVol);
         s_volChanged = true;
-        if (s_t) status("Volume %d%%", host_get_volume());
+        if (s_t) status("Voice %d%%", s_voiceVol);
         return;
     }
     if (s_stage != Stage::Idle && s_stage != Stage::Answered && s_stage != Stage::Error) return;
