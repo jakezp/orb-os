@@ -1900,7 +1900,7 @@ int main(int argc, char **argv) {
         }
         // fulfil route lookups with a mock (the sim has no network)
         char wc[12];
-        if (route_pending(wc, sizeof(wc))) {
+        if (route_pending(wc, sizeof(wc), lv_tick_get())) {
             static const char *cities[] = { "Madrid", "London", "Paris", "Berlin",
                                             "Rome", "Lisbon", "Amsterdam", "Dublin" };
             int h = 0;
@@ -2368,7 +2368,7 @@ int main(int argc, char **argv) {
             }
             radar::select(0);                            // select an aircraft so the card shows
             ui_on_data_updated();
-            { char wc[12]; if (route_pending(wc, sizeof(wc))) route_store(wc, "Madrid", "London"); }
+            { char wc[12]; if (route_pending(wc, sizeof(wc), lv_tick_get())) route_store(wc, "Madrid", "London"); }
             ui_on_data_updated();                        // pick up the mock route for the card
             int ow, oh;
             SDL_GetRendererOutputSize(s_ren, &ow, &oh);

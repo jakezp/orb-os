@@ -625,18 +625,27 @@ static void adsb_task(void*) {
             // short (see photo_client / route_client) so a slow photo server can't freeze the
             // feed for long; the next loop iteration polls again as soon as they return.
             char wantCall[12];
-            if (route_pending(wantCall, sizeof(wantCall))) {
+            // Only the service's own empty answer is final for the session; a failed lookup
+            // (timeout, WiFi blip, HTTP error) backs off and is asked again (route_failed).
+            if (route_pending(wantCall, sizeof(wantCall), millis())) {
                 char from[40] = "", to[40] = "";
                 if (route_cache_get(wantCall, from, sizeof(from), to, sizeof(to))) {
                     route_store(wantCall, from, to);                       // NVS hit, no network
                     Serial.printf("[route] %s (cache): '%s' -> '%s'\n", wantCall, from, to);
-                } else if (route_fetch(wantCall, from, sizeof(from), to, sizeof(to))) {
-                    route_store(wantCall, from, to);
-                    route_cache_put(wantCall, from, to);                  // remember across reboots
-                    Serial.printf("[route] %s (net): '%s' -> '%s'\n", wantCall, from, to);
                 } else {
-                    route_store(wantCall, from, to);   // empty -> don't refetch this session
-                    Serial.printf("[route] %s: no route\n", wantCall);
+                    const RouteResult rr = route_fetch(wantCall, from, sizeof(from), to, sizeof(to));
+                    if (rr == ROUTE_FOUND) {
+                        route_store(wantCall, from, to);
+                        route_cache_put(wantCall, from, to);              // remember across reboots
+                        Serial.printf("[route] %s (net): '%s' -> '%s'\n", wantCall, from, to);
+                    } else if (rr == ROUTE_UNKNOWN) {
+                        route_store(wantCall, from, to);   // the service knows none: final this session
+                        Serial.printf("[route] %s: no route known\n", wantCall);
+                    } else if (route_failed(wantCall, millis())) {
+                        Serial.printf("[route] %s: lookup failed, giving up this session\n", wantCall);
+                    } else {
+                        Serial.printf("[route] %s: lookup failed, will retry\n", wantCall);
+                    }
                 }
             }
             char wantHex[10];

@@ -3,7 +3,10 @@
 // Device-only (uses WiFi/HTTPS). City names are returned in English.
 #include <stddef.h>
 
-bool route_fetch(const char *callsign, char *from, size_t fn, char *to, size_t tn);
+// FOUND: a route. UNKNOWN: the service answered and knows none for this callsign (final).
+// FAILED: the lookup itself failed (no WiFi, timeout, HTTP error, bad reply): ask again.
+enum RouteResult { ROUTE_FAILED = -1, ROUTE_UNKNOWN = 0, ROUTE_FOUND = 1 };
+RouteResult route_fetch(const char *callsign, char *from, size_t fn, char *to, size_t tn);
 
 // NVS route cache (avoids re-querying adsbdb for the same flight across reboots).
 void route_cache_begin();   // call once at boot; clears the cache if the label format changed
