@@ -199,6 +199,11 @@ static int g_sdUpCount = 0;
 static String                g_pendingSlug;
 static volatile uint32_t     g_applySlugAtMs = 0;                       // !=0: reboot when millis() reaches it (clean start after WiFi config)
 static String                g_tz = TZ_STR;                          // POSIX timezone (web-configurable, NVS); applied via configTzTime
+// The network task's reconnect loop stands down until this millis() while a scan or a join
+// asked for by a person is running; see host_wifi_scan_start(). Written by the UI task, read
+// by the network task. (Ported from Techtobi83/orb-os 2.22.12.)
+static volatile uint32_t     g_wifiScanHoldUntil = 0;
+static volatile bool         g_wifiScanPausedAuto = false;   // auto-reconnect is off for a scan; put it back
 // The name of wherever the Orb is, as the person who set it would say it ("Leeds, Utah").
 // Beside g_tz because it is loaded in the same block and for the same reason: both are what
 // a position MEANS rather than the position itself. Empty until something names it, which is
@@ -308,7 +313,13 @@ static void adsb_task(void*) {
             Serial.println("[wifi] connection LOST");
             diag::log("wifi lost");
         }
-        if (!conn) {
+        // The scan's hold is over: the SDK's own auto-reconnect goes back on, then the slow
+        // retry below carries on as before.
+        if (g_wifiScanPausedAuto && (int32_t)(millis() - g_wifiScanHoldUntil) >= 0) {
+            g_wifiScanPausedAuto = false;
+            WiFi.setAutoReconnect(true);
+        }
+        if (!conn && (int32_t)(millis() - g_wifiScanHoldUntil) >= 0) {   // not while a scan or join runs
             static uint32_t s_wifiRetryAt = 0;
             if (millis() - s_wifiRetryAt > 20000UL) {
                 s_wifiRetryAt = millis();
@@ -1486,14 +1497,45 @@ void host_set_location_named(const char *name, double lat, double lon) {
 // timer. Connecting hands off cleanly from WiFiManager's non-blocking portal, then
 // mirrors WiFiManager's own approach on success: reboot for a clean start, since this
 // chip's WiFi/web/mDNS stack doesn't reliably hot-swap networks in place.
-void host_wifi_scan_start() { WiFi.scanNetworks(true /*async*/); }
+//
+// Ported from Techtobi83/orb-os 2.22.12. A station still trying to join a network the Orb
+// cannot reach is "connecting" for as long as it keeps trying, and the driver refuses to scan
+// while it is ("wifi:sta is connecting, return error"): the list comes back empty and there
+// is no way to choose another network, which is exactly the moment a person needs one (the
+// saved network out of range, a router replaced). Dropping the attempt is not enough on its
+// own: the attempt that is cut off ends with "no AP found", which the core treats as
+// reconnectable, so with auto-reconnect on the next attempt starts at once and the scan is
+// refused again. So, when not connected: auto-reconnect goes OFF for the scan, the attempt is
+// dropped (credentials untouched: eraseap false), the network task's retry and roaming stand
+// down, and a refused scan is asked again from host_wifi_scan_result() for a few seconds
+// without blocking. The network task turns auto-reconnect back on when the hold ends.
+static uint32_t s_scanRetryUntil = 0;
+void host_wifi_scan_start() {
+    if (WiFi.status() != WL_CONNECTED) {
+        g_wifiScanHoldUntil = millis() + 20000UL;   // past the scan, and past a person reading it
+        g_wifiScanPausedAuto = true;
+        WiFi.setAutoReconnect(false);
+        WiFi.disconnect(false /*wifioff*/, false /*eraseap*/);
+    }
+    s_scanRetryUntil = millis() + 6000UL;
+    WiFi.scanNetworks(true /*async*/);   // refused or not, the result poll takes it from here
+}
 
 // Returns: -1 = scan still running, -2 = scan failed, >=0 = number of networks written.
 // Deduplicates repeated SSIDs (multiple access points/bands) to the strongest signal.
 int host_wifi_scan_result(char names[][33], int8_t *rssi, bool *isOpen, int maxN) {
     const int16_t n = WiFi.scanComplete();
     if (n == WIFI_SCAN_RUNNING) return -1;
-    if (n == WIFI_SCAN_FAILED || n < 0) return -2;
+    if (n == WIFI_SCAN_FAILED || n < 0) {
+        // Refused while the radio was still letting go of a connect attempt: ask again until
+        // the deadline, and report "still running" meanwhile.
+        if ((int32_t)(millis() - s_scanRetryUntil) < 0) {
+            WiFi.scanNetworks(true /*async*/);
+            return -1;
+        }
+        Serial.println("[wifi] scan refused by the driver");
+        return -2;
+    }
     int count = 0;
     for (int i = 0; i < n && count < maxN; ++i) {
         String ssid = WiFi.SSID(i);
@@ -1588,11 +1630,48 @@ void host_wifi_saved_ssid(char *out, size_t n) {
 void host_wifi_restore_saved() { wifi_restore_credentials(); }
 void host_wifi_forget_backup() { wifi_clear_backup(); }
 
+// The join, started and then STARTED AGAIN until the driver takes it (ported from
+// Techtobi83/orb-os 2.22.12).
+//
+// While the station is still trying to reach the old network the driver refuses a new
+// connect exactly as it refuses a scan: WiFi.begin() fails and the new network's password is
+// never even sent, which the screen then reported as "check the password". So, as for the
+// scan: auto-reconnect off, the old attempt dropped, the network task kept out of the way,
+// and the begin retried from host_wifi_connect_status() until it is accepted, without
+// blocking. Auto-reconnect comes back on the moment the new attempt is under way, so a missed
+// handshake inside it is retried rather than final. The password is held only until the
+// driver has taken it.
+static char     s_joinSsid[33] = "", s_joinPass[65] = "";
+static bool     s_joinPending = false;
+static uint32_t s_joinRetryUntil = 0;
+static void join_settle() {
+    s_joinPending = false;
+    memset(s_joinPass, 0, sizeof(s_joinPass));
+    WiFi.setAutoReconnect(true);
+}
+static void join_try_begin() {
+    // Already in. A begin the driver "refused" has still set the new network's config, and the
+    // station can come up on it moments later; beginning again then drops that live link. So a
+    // station already on this network counts as the join taken.
+    const bool inAlready = WiFi.status() == WL_CONNECTED && WiFi.SSID() == s_joinSsid;
+    if (!inAlready && WiFi.begin(s_joinSsid, s_joinPass) == WL_CONNECT_FAILED) return;   // refused: try again
+    join_settle();
+    Serial.printf("[wifi] joining '%s'\n", s_joinSsid);
+}
+
 void host_wifi_connect(const char *ssid, const char *pass) {
     if (g_wm.getConfigPortalActive()) g_wm.stopConfigPortal();   // hand off cleanly
     wifi_backup_credentials();   // the actual protection; see above
     WiFi.persistent(false);      // belt as well as braces, on the chance it does help
-    WiFi.begin(ssid, pass);
+    g_wifiScanPausedAuto = false;
+    g_wifiScanHoldUntil = millis() + 30000UL;     // longer than the knob's and the cable's 20 s attempt
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(false /*wifioff*/, false /*eraseap*/);
+    snprintf(s_joinSsid, sizeof(s_joinSsid), "%s", ssid);
+    snprintf(s_joinPass, sizeof(s_joinPass), "%s", pass ? pass : "");
+    s_joinPending = true;
+    s_joinRetryUntil = millis() + 8000UL;
+    join_try_begin();
 }
 
 // Now it is true, so now it is written. Called only once the association has actually
@@ -1615,6 +1694,12 @@ void host_wifi_commit_credentials(const char *ssid, const char *pass) {
 
 // 0 = still connecting, 1 = connected, 2 = failed/rejected.
 int host_wifi_connect_status() {
+    if (s_joinPending) {                       // the driver has not taken the join yet
+        if ((int32_t)(millis() - s_joinRetryUntil) < 0) { join_try_begin(); return 0; }
+        join_settle();
+        Serial.println("[wifi] the driver never took the join");
+        return 2;
+    }
     const wl_status_t st = WiFi.status();
     if (st == WL_CONNECTED) return 1;
     if (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL) return 2;
