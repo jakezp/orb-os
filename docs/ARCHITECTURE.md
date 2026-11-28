@@ -49,7 +49,9 @@ full-screen apps (one LVGL screen each):
 Every app is always registered, so indices never shift. Apps a theme turns off are
 marked `hidden` and skipped when cycling. Current roster, in order:
 
-`Clock`, `Flight Tracker`, `Weather Radar`, `Intel`, `Surveillance`, `Settings`
+`Clock`, `Flight Tracker`, `Weather Radar`, `Surveillance`, `Intel`, `Stock Ticker`, `Assistant`,
+`Pet`, `Settings`. `APPS_LAUNCH_ONE` (config.h) takes Weather, Surveillance and the Ticker off,
+and `app_shell::Slot` names the order. See `docs/pet.md` for the Pet.
 
 ## Touch (jakezp fork)
 
@@ -192,6 +194,8 @@ have to be checked on the device.
 
 - **NVS (`Preferences`)**: WiFi credentials, home lat/lon, range, units, mute, active
   theme slug. Survives power loss and firmware updates.
+- **The Pet** keeps its own namespace, `orbpet` (`state` blob, `snd`), written at most
+  once a minute. See `docs/pet.md`.
 - **WiFi memory**: besides the driver's one stored network, the last `WIFI_KNOWN_MAX` (3)
   networks the Orb actually associated with, newest first, as `wifiK<i>s` / `wifiK<i>p` in
   `capsuleradar`. One writer, `wifi_known_remember()` in main.cpp, which refuses unless the
@@ -229,3 +233,4 @@ Bump it on release and tag the commit.
 | `geo.h` / `aircraft.h` | Pure math and types, no hardware |
 | `sim_main.cpp` / `sim_knob.cpp` | Desktop simulator entry point and virtual knob |
 | `main.cpp` | Config, task creation, app registration, main loop |
+| `pet_rules.cpp` / `pet_store.cpp` / `pet_view.cpp` | The Pet: rules (host-tested), state and NVS, screen |
