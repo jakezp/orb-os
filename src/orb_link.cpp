@@ -29,6 +29,8 @@
 #ifdef ARDUINO
 #include "dave_link.h"   // ?orb dave ...: pairing and a signed ping over the cable
 #include "audio.h"       // ?orb mic: the microphone level
+#include "wake_word.h"   // ?orb wake: the on-device wake-word detector
+#include "wake_model_hey_jarvis.h"
 #endif
 void host_set_poll_override(uint32_t ms);   // main.cpp
 void host_location_reset();                 // main.cpp
@@ -984,6 +986,71 @@ void cmd_mic(const char *arg) {
 #endif
 }
 
+// "wake": the wake-word detector's counters as JSON. "wake bench": run 3 s of synthetic
+// audio (1 s of digital silence, then 2 s of low-level noise, 16 kHz) through a fresh
+// begin()/feed() of the hey_jarvis model and report what it cost. Nothing listens to the
+// microphone here. Blocks the loop for the length of the run (about 100 model invocations).
+void cmd_wake(const char *arg) {
+#ifdef ARDUINO
+    const char *sub = arg ? arg : "";
+    if (!strcmp(sub, "bench")) {
+        constexpr size_t kRate = 16000, kSamples = 3 * kRate, kSilent = kRate, kChunk = 512;
+        int16_t *pcm = (int16_t *)heap_caps_malloc(kSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+        if (!pcm) { reply_error("no memory"); return; }
+        uint32_t lcg = 12345;   // fixed seed: every run feeds the same audio
+        for (size_t i = 0; i < kSamples; ++i) {
+            lcg = lcg * 1664525u + 1013904223u;
+            pcm[i] = i < kSilent ? 0 : (int16_t)((int32_t)(lcg >> 16) % 600 - 300);
+        }
+        const size_t intBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        const size_t psBefore  = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+        const uint32_t t0 = micros();
+        if (!wake_word::begin(wake_word::kHeyJarvis)) { heap_caps_free(pcm); reply_error("wake begin failed"); return; }
+        const uint32_t beginUs = micros() - t0;
+        const size_t intAfterBegin = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        const size_t psAfterBegin  = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+        int fired = 0;
+        const uint32_t t1 = micros();
+        for (size_t i = 0; i < kSamples; i += kChunk)
+            fired += wake_word::feed(pcm + i, kSamples - i < kChunk ? kSamples - i : kChunk) ? 1 : 0;
+        const uint32_t feedUs = micros() - t1;
+        const wake_word::Stats st = wake_word::stats();
+        const size_t intAfterFeed = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        wake_word::end();
+        heap_caps_free(pcm);
+        const size_t intAfterEnd = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        out_reset();
+        out_fmt("{\"ok\":true,\"model\":\"%s\",\"audioMs\":%u,\"features\":%lu,\"invokes\":%lu,\"stride\":%d"
+                ",\"avgInvokeUs\":%lu,\"maxInvokeUs\":%lu,\"frontendUs\":%lu,\"frontendUsPerFeature\":%lu"
+                ",\"feedUs\":%lu,\"beginUs\":%lu,\"arenaUsed\":%u,\"arenaSize\":%u"
+                ",\"intFreeBefore\":%u,\"intFreeAfterBegin\":%u,\"intFreeAfterFeed\":%u,\"intFreeAfterEnd\":%u"
+                ",\"psramUsedByBegin\":%d,\"maxProbability\":%.3f,\"detections\":%d}",
+                wake_word::kHeyJarvis.name, (unsigned)(kSamples * 1000 / kRate),
+                (unsigned long)st.features, (unsigned long)st.invokes, st.stride,
+                (unsigned long)(st.invokes ? st.totalInvokeUs / st.invokes : 0), (unsigned long)st.maxInvokeUs,
+                (unsigned long)st.frontendUs, (unsigned long)(st.features ? st.frontendUs / st.features : 0),
+                (unsigned long)feedUs, (unsigned long)beginUs, (unsigned)st.arenaUsed, (unsigned)st.arenaSize,
+                (unsigned)intBefore, (unsigned)intAfterBegin, (unsigned)intAfterFeed, (unsigned)intAfterEnd,
+                (int)psBefore - (int)psAfterBegin, st.maxProbability, fired);
+        out_send();
+        return;
+    }
+    if (*sub) { reply_error("wake: [bench]"); return; }
+    const wake_word::Stats st = wake_word::stats();
+    out_reset();
+    out_fmt("{\"ok\":true,\"active\":%s,\"invokes\":%lu,\"lastInvokeUs\":%lu,\"maxInvokeUs\":%lu"
+            ",\"avgInvokeUs\":%lu,\"frontendUs\":%lu,\"features\":%lu,\"stride\":%d,\"lastProbability\":%.3f"
+            ",\"maxProbability\":%.3f,\"detections\":%lu,\"arenaUsed\":%u,\"arenaSize\":%u}",
+            wake_word::active() ? "true" : "false", (unsigned long)st.invokes, (unsigned long)st.lastInvokeUs,
+            (unsigned long)st.maxInvokeUs, (unsigned long)(st.invokes ? st.totalInvokeUs / st.invokes : 0),
+            (unsigned long)st.frontendUs, (unsigned long)st.features, st.stride, st.lastProbability,
+            st.maxProbability, (unsigned long)st.detections, (unsigned)st.arenaUsed, (unsigned)st.arenaSize);
+    out_send();
+#else
+    reply_error("device only");
+#endif
+}
+
 void dispatch(char *line) {
     // Split the verb from the rest. Only one argument is ever needed, so the remainder is
     // taken whole rather than tokenised further: a slug never contains a space, and if one
@@ -1033,6 +1100,7 @@ void dispatch(char *line) {
     else if (!strcmp(line, "sync-status")) cmd_sync_status();
     else if (!strcmp(line, "dave"))      cmd_dave(arg);
     else if (!strcmp(line, "mic"))       cmd_mic(arg);
+    else if (!strcmp(line, "wake"))      cmd_wake(arg);
     else                                 reply_error("unknown command");
 }
 
