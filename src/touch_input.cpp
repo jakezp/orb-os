@@ -26,13 +26,14 @@ constexpr int      TAP_SLOP_PX  = 18;    // movement still counted as a tap
 constexpr int      SWIPE_MIN_PX = 70;    // vertical travel that makes a swipe
 constexpr uint32_t SWIPE_MAX_MS = 800;
 constexpr int      DETENT_PX    = 38;    // drag distance per knob detent
-// On screens that scroll, a drag is a turn, so "swipe up for the menu" has to be told
-// apart by where it starts: the bottom band of the glass, like a phone's home gesture.
+// "Swipe up for the menu" only counts when it starts in the bottom band of the glass, like a
+// phone's home gesture, on every screen. A swipe up anywhere else does nothing (or scrolls,
+// on a screen that scrolls), so a stray upward drag never leaves the app.
 constexpr int      EDGE_BAND_PX = 80;
 
 bool     s_down = false;
 bool     s_swallow = false;   // this touch woke the screen; act on none of it
-bool     s_edge = false;      // began in the bottom band of a scrolling screen
+bool     s_edge = false;      // began in the bottom band of the glass
 bool     s_moved = false;
 bool     s_scrolled = false;
 int      s_lifts = 0;
@@ -76,7 +77,7 @@ void on_release(uint32_t now) {
     const uint32_t held = now - s_downMs;
     if (!s_moved && held <= TAP_MAX_MS) { on_tap(s_x0, s_y0); return; }
     const bool swipeUp = dy <= -SWIPE_MIN_PX && abs(dy) * 2 > abs(dx) * 3 && held <= SWIPE_MAX_MS;
-    if (swipeUp && !s_scrolled && (!scrolling_screen() || s_edge)) {
+    if (swipeUp && !s_scrolled && s_edge) {
         ++s_swipes; s_last = "swipe up";
         ui_touch_card_hide();
         input_router::openMenu();
@@ -113,7 +114,7 @@ bool touch_input::poll(bool screenIdle) {
             s_moved = s_scrolled = false;
             s_downMs = now;
             s_x0 = s_x = x; s_y0 = s_y = s_yRef = y;
-            s_edge = scrolling_screen() && y >= SCREEN_H - EDGE_BAND_PX;
+            s_edge = y >= SCREEN_H - EDGE_BAND_PX;
             return true;
         }
         s_x = x; s_y = y;

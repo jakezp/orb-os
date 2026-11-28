@@ -7,8 +7,8 @@
 //
 //   tap                  -> knob push. On Flight Tracker, a tap on an aircraft opens its
 //                           detail card instead, and the next tap anywhere closes it.
-//   swipe up             -> rock (opens the app menu). On a screen that scrolls (the menu,
-//                           Settings), only a swipe that starts at the bottom edge does this.
+//   swipe up             -> rock (opens the app menu), only when the swipe starts in the
+//                           bottom band of the glass.
 //   drag up / down       -> knob turn left / right, one detent per DETENT_PX, on the screens
 //                           that scroll.
 //
