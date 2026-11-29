@@ -41,6 +41,9 @@ volatile int   s_voiceVol = 100;        // spoken answers' own volume (NVS "avol
 volatile bool  s_wakeOn = true;         // NVS "wake"
 volatile bool  s_woke = false;          // the word was heard; loop() opens the Assistant
 volatile bool  s_byWake = false;        // this question was started by the wake word
+volatile bool  s_followUp = false;      // listening again straight after an answer, no word needed
+volatile bool  s_saveVol = false;       // the voice volume changed: loop() writes it (flash, internal stack)
+constexpr uint32_t FOLLOW_UP_MS = 5000; // how long it waits for a follow-up before going quiet
 volatile uint32_t s_quietUntil = 0;     // no listening until then (the Orb's own voice is fading)
 TaskHandle_t   s_wakeTask = nullptr;
 volatile bool  s_wakeTesting = false;   // the self-test owns the detector
@@ -50,6 +53,7 @@ Texts         *s_t = nullptr;            // PSRAM
 TaskHandle_t   s_task = nullptr;
 enum class Cmd : uint8_t { None, Listen, Ping };
 volatile Cmd   s_cmd = Cmd::None;
+volatile bool  s_listenNext = false;    // a question asked while a ping was running: run it after
 
 // Providers Dave offers, as it names them, and what the screen calls them.
 struct Provider { const char *id; const char *name; };
@@ -162,7 +166,8 @@ void run_question() {
     if (!wav) { fail("Not enough memory to listen."); return; }
     int16_t *pcm = (int16_t *)(wav + 44);
     if (!audio_mic_enable(true)) { heap_caps_free(wav); fail("The microphone didn't start."); return; }
-    if (s_byWake) { vTaskDelay(pdMS_TO_TICKS(180)); audio_mic_enable(false); audio_mic_enable(true); }   // past the tick, stale samples dropped
+    if (s_followUp) audio_play(AUDIO_WIND);   // the same "I'm listening" tick the wake word gets
+    if (s_byWake || s_followUp) { vTaskDelay(pdMS_TO_TICKS(180)); audio_mic_enable(false); audio_mic_enable(true); }   // past the tick, stale samples dropped
     set_stage(Stage::Listening);
     status("Listening...");
     set_text(s_t->q, sizeof(s_t->q), "");
@@ -192,7 +197,7 @@ void run_question() {
         bump();
         if (rms > threshold) { speechMs += 30; quietMs = 0; if (speechMs >= MIN_SPEECH_MS) spoke = true; }
         else if (spoke) { quietMs += 30; if (quietMs >= END_PAUSE_MS) break; }
-        if (!spoke && elapsed >= NO_SPEECH_MS) break;
+        if (!spoke && elapsed >= (s_followUp ? FOLLOW_UP_MS : NO_SPEECH_MS)) break;
     }
     if (!s_wakeOn) audio_mic_enable(false);
     s_level = 0;
@@ -200,6 +205,9 @@ void run_question() {
     Serial.printf("[assist] heard %d samples, loudest frame %.0f, floor %.0f, speech %lu ms, %s\n",
                   got, s_maxRms, floor, (unsigned long)speechMs, spoke ? "spoke" : "silent");
     if (!s_open) { heap_caps_free(wav); return; }
+    // Nothing said in the follow-up window: the conversation simply rests. Not an error.
+    if (!spoke && !s_stop && s_followUp) { heap_caps_free(wav); s_followUp = false; status(""); set_stage(Stage::Answered); return; }
+    s_followUp = false;
     if (!spoke && !s_stop) { heap_caps_free(wav); fail("I didn't hear anything. Push to try again."); return; }
 
     // WAV header in front of the samples, then off to Dave.
@@ -271,36 +279,49 @@ void run_question() {
     dave_link::release(cur);
     audio_set_voice_level(-1);
     s_quietUntil = millis() + 1200;
-    if (s_volChanged) { s_volChanged = false; save_voice_volume(); }
+    if (s_volChanged) { s_volChanged = false; s_saveVol = true; }
+    // Heard all the way through (not stopped with a push, screen still up): listen once more,
+    // so "how far is it from Cape Town?" needs neither the word nor a push.
+    if (!s_stop && s_open) s_followUp = true;
     if (s_open) set_stage(Stage::Answered);
 }
 
-void worker(void *) {
-    for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        const Cmd c = s_cmd;
-        s_cmd = Cmd::None;
-        if (c == Cmd::Ping) {
-            uint8_t *r = nullptr; size_t n = 0;
-            int st = dave_link::request("GET", "/orb/v1/ping", nullptr, 0, nullptr, &r, &n, 6000);
-            // The first connection after the WiFi comes up can stall; one more try before
-            // telling anyone Dave is away.
-            if (st < 0 && st != -401) { dave_link::release(r); r = nullptr; vTaskDelay(pdMS_TO_TICKS(500));
-                                        st = dave_link::request("GET", "/orb/v1/ping", nullptr, 0, nullptr, &r, &n, 6000); }
-            if (st == 200 && r) parse_providers(r, n);
-            else if (st == -401) { dave_link::forget(); set_stage(Stage::Unpaired); status("Push to pair with Dave."); }
-            else if (s_stage == Stage::Idle) status("Dave isn't answering right now.");
-            dave_link::release(r);
-        } else if (c == Cmd::Listen) {
-            run_question();
-        }
+// One command, run on dave_link's worker (see command()). Ping, or a question and its follow-ups.
+void assist_job() {
+    const Cmd c = s_cmd;
+    if (c == Cmd::Ping) {
+        uint8_t *r = nullptr; size_t n = 0;
+        int st = dave_link::request("GET", "/orb/v1/ping", nullptr, 0, nullptr, &r, &n, 6000);
+        // The first connection after the WiFi comes up can stall; one more try before
+        // telling anyone Dave is away.
+        if (st < 0 && st != -401) { dave_link::release(r); r = nullptr; vTaskDelay(pdMS_TO_TICKS(500));
+                                    st = dave_link::request("GET", "/orb/v1/ping", nullptr, 0, nullptr, &r, &n, 6000); }
+        if (st == 200 && r) parse_providers(r, n);
+        else if (st == -401) { dave_link::forget(); set_stage(Stage::Unpaired); status("Push to pair with Dave."); }   // forget() only flags the NVS wipe
+        else if (s_stage == Stage::Idle && !s_listenNext) status("Dave isn't answering right now.");
+        dave_link::release(r);
     }
+    if (c == Cmd::Listen || (c == Cmd::Ping && s_listenNext && s_stage != Stage::Unpaired)) {
+        s_listenNext = false;
+        s_cmd = Cmd::Listen;
+        run_question();
+        while (s_followUp && s_open && s_stage == Stage::Answered) run_question();
+        s_followUp = false;
+    }
+    s_cmd = Cmd::None;
 }
 
+// The Assistant has no task of its own: its work runs on dave_link's worker, the one task that
+// talks to Dave. (It had an 8 KB task; moving that stack to PSRAM to save internal RAM tripped
+// lwIP's assert that TCP never runs on a PSRAM stack, 2026-11-29.)
 void command(Cmd c) {
-    if (!s_task) return;
+    if (c == Cmd::Listen && s_cmd == Cmd::Ping) { s_listenNext = true; return; }   // straight after the ping
+    if (s_cmd != Cmd::None) return;            // one at a time
     s_cmd = c;
-    xTaskNotifyGive(s_task);
+    if (!dave_link::post(assist_job)) {
+        s_cmd = Cmd::None;
+        if (c == Cmd::Listen) fail("Dave is busy. Try again in a moment.");
+    }
 }
 
 void resolve_stage() {
@@ -365,6 +386,7 @@ void assistant::begin() {
 }
 
 void assistant::tick() {
+    if (s_saveVol) { s_saveVol = false; save_voice_volume(); }
     if (!s_woke) return;
     s_woke = false;
     // From any screen: the Assistant comes up and starts listening, as if pushed.
@@ -430,7 +452,7 @@ const char *assistant::wakeWord() {
 void assistant::open() {
     if (!s_t) { s_t = (Texts *)ps(sizeof(Texts)); if (s_t) memset(s_t, 0, sizeof(Texts)); }
     if (!s_t) return;
-    if (!s_task) xTaskCreatePinnedToCore(worker, "assist", 8192, nullptr, 1, &s_task, 0);
+    // (no task of its own: see command())
     s_open = true;
     s_fresh = true;
     { Preferences p; p.begin("capsuleradar", true); s_voiceVol = p.getInt("avol", 100); p.end(); }

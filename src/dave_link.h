@@ -48,6 +48,10 @@ namespace dave_link {
                  const char *contentType, uint8_t **out, size_t *outLen, uint32_t timeoutMs);
     void release(uint8_t *buf);
 
+    // Run `job` on dave_link's worker (core 0, internal-RAM stack), where request() may be
+    // called. False if the worker is already busy. The Assistant's questions run this way.
+    bool post(void (*job)());
+
     // Queue a signed ping on the worker task; the result lands in lastError() / state().
     bool ping();
     const char *lastPing();

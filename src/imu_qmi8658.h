@@ -8,3 +8,4 @@ int  imu_facedown();   // 1 = face-down, 0 = not, -1 = read unavailable (don't c
 // accelerometer by more than MOTION_WAKE_LSB between two reads. Call it often (every 50 ms
 // or so); a knock is over in less than that and a slow poll would sample either side of it.
 int  imu_motion();
+void imu_note_upright();   // input happened: the Orb is face-up now, re-learn "resting"

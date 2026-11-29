@@ -38,7 +38,8 @@ bool     s_haveKey = false;
 uint64_t s_counter = 0, s_reserved = 0;
 SemaphoreHandle_t s_reqLock = nullptr;    // one request on the wire at a time
 TaskHandle_t s_task = nullptr;
-enum class Job : uint8_t { None, Pair, Ping };
+enum class Job : uint8_t { None, Pair, Ping, Custom };
+void (*volatile s_custom)() = nullptr;    // a caller's job (the Assistant's question), run here
 volatile Job s_job = Job::None;
 char s_name[41] = "Orb";
 lv_obj_t *s_panel = nullptr;
@@ -161,12 +162,28 @@ void save_pairing() {
     p.putULong64("ctr", s_reserved);
     p.end();
 }
+// Flash writes never happen on the caller's task. The Assistant's task keeps its stack in
+// PSRAM to spare internal RAM (2026-11-29: the WiFi driver ran out of it and aborted), and a
+// task with a PSRAM stack must not write flash. So callers raise a flag and dave_link::tick()
+// (loop, internal stack) does the write. The counter reservation is asked for 16 ahead, so a
+// request normally never waits for it; if it ever does, it waits up to 2 s, then gives up
+// rather than reuse a counter Dave has already seen.
+volatile bool s_reservePending = false, s_savePending = false, s_clearPending = false;
+
 uint64_t next_counter() {
-    if (++s_counter > s_reserved) {
-        s_reserved = s_counter + CTR_BLOCK;
-        Preferences p; p.begin(NVS_NS, false); p.putULong64("ctr", s_reserved); p.end();
+    portENTER_CRITICAL(&s_mux);
+    const uint64_t c = ++s_counter;
+    const bool ahead = c + 16 <= s_reserved;
+    const bool covered = c <= s_reserved;
+    portEXIT_CRITICAL(&s_mux);
+    if (!ahead) s_reservePending = true;
+    if (covered) return c;
+    for (int i = 0; i < 200; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        portENTER_CRITICAL(&s_mux); const bool ok = c <= s_reserved; portEXIT_CRITICAL(&s_mux);
+        if (ok) return c;
     }
-    return s_counter;
+    return 0;   // no reservation in time: the caller must not send
 }
 
 // ---- finding Dave ----
@@ -359,6 +376,7 @@ void worker(void *) {
         const Job j = s_job;
         if (j == Job::Pair) run_pairing();
         else if (j == Job::Ping) run_ping();
+        else if (j == Job::Custom && s_custom) s_custom();
         s_job = Job::None;
     }
 }
@@ -404,11 +422,27 @@ void show_panel(const char *code) {
 void dave_link::begin() {
     load();
     s_reqLock = xSemaphoreCreateMutex();
-    xTaskCreatePinnedToCore(worker, "dave", 6144, nullptr, 1, &s_task, 0);
+    // 8 KB, internal RAM, and the only task that talks to Dave: pairing, pings and the
+    // Assistant's questions (post()). One stack instead of two saves ~6 KB of the internal RAM
+    // WiFi needs, and it must be internal: lwIP asserts if a TCP connect runs on a PSRAM stack.
+    xTaskCreatePinnedToCore(worker, "dave", 8192, nullptr, 1, &s_task, 0);
     Serial.printf("[dave] %s\n", s_haveKey ? "paired" : "not paired");
 }
 
 void dave_link::tick() {
+    if (s_clearPending) {
+        s_clearPending = false;
+        Preferences p; p.begin(NVS_NS, false); p.clear(); p.end();
+    }
+    if (s_reservePending) {
+        s_reservePending = false;
+        portENTER_CRITICAL(&s_mux);
+        const uint64_t r = (s_counter > s_reserved ? s_counter : s_reserved) + CTR_BLOCK;
+        portEXIT_CRITICAL(&s_mux);
+        Preferences p; p.begin(NVS_NS, false); p.putULong64("ctr", r); p.end();
+        portENTER_CRITICAL(&s_mux); s_reserved = r; portEXIT_CRITICAL(&s_mux);   // only once it is on flash
+    }
+    if (s_savePending) { s_savePending = false; save_pairing(); }
     char code[5];
     portENTER_CRITICAL(&s_mux); memcpy(code, s_code, 5); portEXIT_CRITICAL(&s_mux);
     const bool want = s_state == State::Waiting && code[0];
@@ -436,6 +470,14 @@ bool dave_link::startPairing(const char *name) {
     return true;
 }
 
+bool dave_link::post(void (*job)()) {
+    if (s_job != Job::None || !s_task || !job) return false;
+    s_custom = job;
+    s_job = Job::Custom;
+    xTaskNotifyGive(s_task);
+    return true;
+}
+
 bool dave_link::ping() {
     if (s_job != Job::None || !s_task) return false;
     s_job = Job::Ping;
@@ -444,7 +486,7 @@ bool dave_link::ping() {
 }
 
 void dave_link::forget() {
-    Preferences p; p.begin(NVS_NS, false); p.clear(); p.end();
+    s_clearPending = true;                       // the NVS wipe happens in tick(), see above
     memset(s_key, 0, sizeof(s_key));
     s_haveKey = false; s_device[0] = '\0'; s_counter = s_reserved = 0;
     s_state = State::Unpaired;
@@ -483,11 +525,12 @@ int dave_link::request(const char *method, const char *target, const uint8_t *bo
     Reply r;
     for (int attempt = 0; attempt < 2; ++attempt) {
         const uint64_t counter = next_counter();
+        if (counter == 0) { xSemaphoreGive(s_reqLock); set_error("Busy."); return -14; }
         request_mac(s_key, method, target, counter, (int64_t)now, hash, sig);
         snprintf(headers, sizeof(headers), "X-Orb-Device: %s\r\nX-Orb-Counter: %llu\r\nX-Orb-Time: %lld\r\nX-Orb-Sig: %s\r\n",
                  s_device, (unsigned long long)counter, (long long)now, sig);
         r = http(method, target, headers, body, len, ctype, timeoutMs);
-        if (r.status == -3 && attempt == 0 && discover()) { save_pairing(); continue; }
+        if (r.status == -3 && attempt == 0 && discover()) { s_savePending = true; continue; }
         if (r.status > 0) {
             char bh[65], want[65];
             sha256_hex(r.body ? r.body : (const uint8_t *)"", r.len, bh);

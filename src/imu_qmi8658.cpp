@@ -87,6 +87,16 @@ int imu_motion() {
 // 1 = face-down, 0 = not, -1 = couldn't read (shared I2C bus is noisy — a failed read
 // must NOT be treated as "not face-down", or it keeps resetting the debounce counter and
 // the screen never sleeps).
+// The resting orientation, learned rather than assumed (see below). The first reading after a
+// boot seeds it, which goes wrong when the Orb is being handled at that moment: an Orb that
+// rebooted in a hand learned "tilted" as face-up, read the desk as face-down, and kept turning
+// its screen off (2026-11-29). So a knob turn or a touch, which can only happen face-up,
+// re-learns it: imu_note_upright().
+static int32_t s_ref = 0;
+static bool    s_haveRef = false;
+static volatile bool s_relearn = false;
+void imu_note_upright() { s_relearn = true; }
+
 int imu_facedown() {
     if (!s_ok) return -1;
     uint8_t b[2];
@@ -97,8 +107,8 @@ int imu_facedown() {
     // board sits in the case, and it isn't the same on every unit). Track a slow baseline
     // of the *resting* az and call it face-down when gravity swings to the far OPPOSITE
     // side — i.e. the device was flipped over. Works whatever the sensor's sign.
-    static int32_t ref = 0; static bool haveRef = false;
-    if (!haveRef) { ref = az; haveRef = true; }
+    if (s_relearn || !s_haveRef) { s_ref = az; s_haveRef = true; s_relearn = false; }
+    int32_t &ref = s_ref;
     const bool down = (ref < 0) ? (az > FACEDOWN_THRESHOLD) : (az < -FACEDOWN_THRESHOLD);
     if (!down) ref += (az - ref) >> 4;   // EMA toward the current (not-face-down) orientation
     return down ? 1 : 0;

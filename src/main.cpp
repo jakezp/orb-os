@@ -3944,7 +3944,9 @@ void setup() {
     // just sit unused. That memory goes to the Weather Radar animation frames instead.
     g_ac_mutex = xSemaphoreCreateMutex();
     psram_mark("before adsb task");
-    xTaskCreatePinnedToCore(adsb_task, "adsb", 7168, nullptr, 1, &g_adsbTaskHandle, 0);
+    // 8 KB, from 7: route retry and the special-aircraft checks left 768 bytes of headroom
+    // (measured 2026-11-29), too close to an overflow on an unlucky JSON page.
+    xTaskCreatePinnedToCore(adsb_task, "adsb", 8192, nullptr, 1, &g_adsbTaskHandle, 0);
     // 7168, not 6144. 6144 was tried and MEASURED: under a real fetch the high-water mark
     // fell to 1,012 bytes of headroom, which is not a margin, it is a fuse. A FreeRTOS stack
     // overflow is a hard crash and this task runs unattended for weeks. So the saving here is
@@ -4657,6 +4659,10 @@ void loop() {
         int32_t kd = knob::takeDelta();
         bool pressed = knob::takePress();
         if (kd != 0 || pressed) {
+            // A turn or a push means the Orb is face-up in somebody's hand: end a face-down
+            // sleep that a mislearned orientation started, and teach the IMU this is upright.
+            imu_note_upright();
+            if (g_asleep) { g_asleep = false; applyBrightness(); }
             display::noteActivity();    // knob use keeps the screen awake
             // And brings it back NOW. The idle check below runs on the IMU's 400 ms tick,
             // and the first stranger to build one reported that a twist or a press did not
@@ -4672,7 +4678,9 @@ void loop() {
     // Touch, after the knob so a turn and a tap in the same pass land in that order. It
     // wakes the screen the way the knob does; a touch that lands on a dimmed screen is only
     // a wake (touch_input swallows the rest of it).
-    if (touch_input::poll(g_idle)) {
+    if (touch_input::poll(g_idle || g_asleep)) {
+        imu_note_upright();             // a touch is face-up by definition, as a turn is
+        if (g_asleep) { g_asleep = false; applyBrightness(); }
         display::noteActivity();
         if (g_idle) { g_idle = false; applyBrightness(); }
     }
