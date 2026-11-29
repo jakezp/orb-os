@@ -60,7 +60,7 @@ weather     444 KB free  -> 1438 KB free      (all five frames, first time on ha
 
 | App | Holds | Roughly |
 |---|---|---|
-| **Clock** | canvas + rotation cache | 848 KB |
+| **Clock** | canvas + rotation cache, and any turning wheels (THEME_CAPS 59: a few tens of KB, decoded from the card on entry) | 848 KB + wheels |
 | **Flight tracker** | plate + glass + road cache + coastline + text canvas | ~1.4 MB |
 | **Weather radar** | 5 frames + back buffer, PNG decoder, plate crop | ~1.8 MB |
 | **News** | plate + glass | ~1.1 MB |

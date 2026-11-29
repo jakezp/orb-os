@@ -934,6 +934,9 @@ static const uint32_t LAY_SPREAD_MAX_MS = 400;
 // Where the tick is currently aimed. Defined up here because the layer cache's rebuild
 // cadence reads it; the sweep's own use of it is below, next to the beat accounting.
 static uint32_t s_tickPeriod = 0;
+// How often a ticking dial composes a FULL face, which turning wheels can make less often
+// than it wakes. 0 until the ticking path has set it.
+static uint32_t s_facePeriod = 0;
 static bool sweep_possible();                 // defined with the sweep's rules, far below
 // Set for one compose by the caller that knows the hands have not moved. compose_custom
 // then blits each layer at the exact point in the sequence its contents belong, instead of
@@ -1161,7 +1164,8 @@ static bool layers_tick(float minAng, float hrAng, bool spread) {
 // one place on the device that has nothing to spare: see layers_tick.
 static bool layers_spreadable() {
     if (sweep_possible()) return true;
-    return s_tickPeriod > 0 && s_tickPeriod < LAY_SPREAD_MAX_MS;
+    const uint32_t p = s_facePeriod ? s_facePeriod : s_tickPeriod;
+    return p > 0 && p < LAY_SPREAD_MAX_MS;
 }
 
 
@@ -1381,6 +1385,142 @@ static void blend_custom_hand(const uint8_t *src, int sw, int sh, int pivotX, in
     }
 }
 
+
+// ---- turning wheels (THEME_CAPS 59) ------------------------------------------
+//
+// A design can cut wheels out of its own movement and have them turn. Each is a disc of the
+// same pixels the plate already shows, so turning it over the painted wheel hides the still
+// one, and the whole cost is one rotate-and-blend inside the wheel's own box: the same blit
+// the hands use, on a picture a fraction of their size.
+//
+// What makes this cheap is WHERE it is repainted, not how. The dial is composited once into
+// caches that a sweeping second hand restores from (s_under, s_noMin, below). A wheel lies
+// under everything, so when it turns, every cache holding it is stale inside its box and
+// nowhere else. That box is recomposed into each cache at the angles the cache was built
+// with, and the next sweep frame repaints it on the glass together with its own box, so the
+// hand's rate is untouched and nothing outside the wheel is redrawn. On a ticking dial the
+// box is recomposed straight onto the glass between ticks. Rate-limited to gearFps, and a
+// wheel is only repainted once it has turned gearStepDeg, so a slow centre wheel costs a
+// repaint every few seconds and a fast escape wheel costs at most gearFps a second.
+//
+// Angles come from the wall clock, not from frames counted, so a wheel at 0.1 degrees a
+// second IS the minute hand, one at 6 is the seconds, and none drifts with load.
+static float    s_gearAng[theme_style::GEAR_MAX] = { 0 };   // the angle each wheel is DRAWN at
+static bool     s_gearAngSet = false;
+static uint32_t s_gearLastMs = 0;
+// The box a turned wheel left stale on the glass, for the next sweep frame to repaint.
+static lv_area_t s_gearPend = { 0, 0, 0, 0 };
+static bool      s_gearPendOn = false;
+// Hand angles {hour, minute, second} for a compose that must reproduce a cache exactly,
+// rather than the hands as they are now. nullptr means "now".
+static const float *s_angOv = nullptr;
+// The angles the last compose drew, so a cache can be told what it is a picture of.
+static float s_lastAng[3] = { 0, 0, 0 };
+
+static bool gears_on() {
+    return s_face == FACE_CUSTOM && theme_style::clock().gearN > 0;
+}
+static void area_join(lv_area_t &a, const lv_area_t &b);   // with the hand boxes, below
+
+// Seconds since local midnight, with the fraction.
+static double day_seconds() {
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    struct tm ti;
+    const time_t t = (time_t)tv.tv_sec;
+    localtime_r(&t, &ti);
+    return ti.tm_hour * 3600.0 + ti.tm_min * 60.0 + ti.tm_sec + tv.tv_usec / 1e6;
+}
+
+static float gear_target(int i, double t) {
+    const theme_style::Gear &g = theme_style::clock().gear[i];
+    double a = fmod((double)g.phase + (double)g.degPerSec * t, 360.0);
+    if (a < 0) a += 360.0;
+    return (float)a;
+}
+
+// A wheel's box does not depend on its angle: the furthest corner from the pivot, all round.
+static lv_area_t gear_box(int i, const CustomSprite &spr) {
+    const theme_style::Gear &g = theme_style::clock().gear[i];
+    const float rx = fmaxf((float)g.pivotX, (float)(spr.w - g.pivotX));
+    const float ry = fmaxf((float)g.pivotY, (float)(spr.h - g.pivotY));
+    const float reach = sqrtf(rx * rx + ry * ry) + 2.0f;
+    lv_area_t a;
+    a.x1 = (lv_coord_t)fmaxf(0.0f, floorf(g.x - reach));
+    a.y1 = (lv_coord_t)fmaxf(0.0f, floorf(g.y - reach));
+    a.x2 = (lv_coord_t)fminf((float)SCREEN_W - 1, ceilf(g.x + reach));
+    a.y2 = (lv_coord_t)fminf((float)SCREEN_H - 1, ceilf(g.y + reach));
+    return a;
+}
+
+// Every wheel to where the wall clock has it. Called before any full compose, so the caches
+// and the glass always agree on the angles.
+// Held still by the self-test's sweep checks, which compare composes made milliseconds apart
+// and would otherwise measure a fast wheel turning between them.
+static bool s_gearFreeze = false;
+static void gears_sync() {
+    if (!gears_on()) return;
+    if (s_gearFreeze && s_gearAngSet) return;
+    const double t = day_seconds();
+    const theme_style::Clock &cs = theme_style::clock();
+    for (int i = 0; i < cs.gearN; ++i) s_gearAng[i] = gear_target(i, t);
+    s_gearAngSet = true;
+    s_gearLastMs = lv_tick_get();
+}
+
+// Which wheels have turned far enough to be worth a repaint, at most gearFps times a second.
+// Moves their drawn angles on and returns the box they cover; false when nothing is due.
+static bool gears_advance(lv_area_t &box) {
+    if (!gears_on() || s_gearFreeze) return false;
+    if (!s_gearAngSet) { gears_sync(); return false; }
+    const theme_style::Clock &cs = theme_style::clock();
+    const uint32_t now = lv_tick_get();
+    const uint32_t period = 1000u / (uint32_t)(cs.gearFps < 1 ? 1 : cs.gearFps);
+    if (now - s_gearLastMs < period) return false;
+    const double t = day_seconds();
+    bool any = false;
+    for (int i = 0; i < cs.gearN; ++i) {
+        if (!cs.gear[i].show) continue;
+        const float want = gear_target(i, t);
+        float d = want - s_gearAng[i];
+        while (d > 180.0f) d -= 360.0f;
+        while (d < -180.0f) d += 360.0f;
+        if (fabsf(d) < cs.gearStepDeg) continue;
+        CustomSprite spr = custom_gear(i);
+        s_gearAng[i] = want;
+        if (!spr.data) continue;
+        const lv_area_t b = gear_box(i, spr);
+        if (!any) box = b; else area_join(box, b);
+        any = true;
+    }
+    if (any) s_gearLastMs = now;
+    return any;
+}
+
+// Directly above the plate, in the order the design lists them, inside the current clip.
+static void draw_gears() {
+    if (!gears_on()) return;
+    if (!s_gearAngSet) gears_sync();
+    const theme_style::Clock &cs = theme_style::clock();
+    for (int i = 0; i < cs.gearN; ++i) {
+        const theme_style::Gear &g = cs.gear[i];
+        if (!g.show) continue;
+        CustomSprite spr = custom_gear(i);
+        if (spr.data) blend_custom_hand(spr.data, spr.w, spr.h, g.pivotX, g.pivotY,
+                                        (float)g.x, (float)g.y, s_gearAng[i], 0);
+    }
+}
+
+// Can a turned wheel be repainted inside its own box? Not when the plate turns with a hand
+// (the whole dial moves anyway), and not under the text banners, which LVGL draws across the
+// whole canvas and cannot be confined to a box. Those designs turn their wheels with each
+// full compose instead: slower, and never wrong.
+static bool gear_partial_ok() {
+    const theme_style::Clock &cs = theme_style::clock();
+    if (cs.plateFollow > 0 && cs.plateFollow < 4) return false;
+    if (cs.text1.show || cs.text2.show) return false;
+    return true;
+}
 
 // Composite the editor's exact pixels: plate (background) -> live text -> hand
 // sprites (rotated, in the editor's draw order/blend) -> overlay (hub, rim, glass).
@@ -1636,11 +1776,25 @@ static void compose_custom(const struct tm *ti, int stopKind, bool withOverlay) 
     const uint32_t ph0 = micros();
 #endif
     const int pf = theme_style::clock().plateFollow;
+    const bool fullClip = s_clipX0 == 0 && s_clipY0 == 0 && s_clipX1 == SCREEN_W - 1 && s_clipY1 == SCREEN_H - 1;
     if (plate) {
         if (pf > 0 && pf < 4) blit_plate_rot(plate, followAng[pf]);
-        else memcpy(s_buf, plate, (size_t)SCREEN_W * SCREEN_H * sizeof(lv_color_t));
+        else if (fullClip) memcpy(s_buf, plate, (size_t)SCREEN_W * SCREEN_H * sizeof(lv_color_t));
+        else {
+            // A wheel's box only (gear_partial_ok rules out the rotated plate).
+            const size_t n = (size_t)(s_clipX1 - s_clipX0 + 1) * sizeof(lv_color_t);
+            for (int y = s_clipY0; y <= s_clipY1; ++y)
+                memcpy(&s_buf[y * SCREEN_W + s_clipX0], &plate[y * SCREEN_W + s_clipX0], n);
+        }
     }
-    else lv_canvas_fill_bg(s_canvas, lv_color_hex(theme_style::clock().bg), LV_OPA_COVER);
+    else if (fullClip) lv_canvas_fill_bg(s_canvas, lv_color_hex(theme_style::clock().bg), LV_OPA_COVER);
+    else {
+        const lv_color_t bgc = lv_color_hex(theme_style::clock().bg);
+        for (int y = s_clipY0; y <= s_clipY1; ++y)
+            for (int x = s_clipX0; x <= s_clipX1; ++x) s_buf[y * SCREEN_W + x] = bgc;
+    }
+    // THEME_CAPS 59: the turning wheels, on the plate and under everything else.
+    draw_gears();
 
     // Live text banners in the design's real baked font (+ firmware glow). A curved banner
     // arcs along the rim instead of sitting on a straight baseline.
@@ -1696,7 +1850,11 @@ static void compose_custom(const struct tm *ti, int stopKind, bool withOverlay) 
     // instant the step ends, so it always comes to rest on a mark.
     if (railwayNow && s_stepEase >= 0.0f) mins = (float)ti->tm_min + s_stepEase;
     const float hrs = (ti->tm_hour % 12) + mins / 60.0f;
-    const float ang[5] = { hrs * 30.0f, mins * 6.0f, sec * 6.0f, 0.0f, 0.0f };
+    // A compose that has to reproduce a cache (a turned wheel's box, below) draws the hands
+    // where that cache has them rather than where they are now, or the box would show a seam.
+    const float ang[5] = { s_angOv ? s_angOv[0] : hrs * 30.0f, s_angOv ? s_angOv[1] : mins * 6.0f,
+                           s_angOv ? s_angOv[2] : sec * 6.0f, 0.0f, 0.0f };
+    s_lastAng[0] = ang[0]; s_lastAng[1] = ang[1]; s_lastAng[2] = ang[2];
     // Geometry, draw order, and the per-hand show gate come from the active theme at
     // runtime (theme_style, fed by /themes/<slug>/clock_style.json) rather than from the
     // compile-time CUSTOM_* macros, so hands travel with the theme like every other
@@ -1827,6 +1985,13 @@ static float hour_angle_now(const struct tm *ti);
 // hold the last reported averages so /health can carry them, and a report becomes a URL.
 static float s_costFace = 0, s_costPlate = 0, s_costText = 0, s_costHands = 0;
 
+// What the last full face on the glass was, for a ticking dial's wheels to repaint into.
+static bool       s_fullUsedLayers = false;
+static struct tm  s_fullTm = {};
+static lv_color_t *s_fullBuf = nullptr;
+static int        s_fullBg = -1;
+static float      s_lastFullAng[3] = { 0, 0, 0 };
+
 static void draw_custom(const struct tm *ti) {
     // THE FAST PATH FOR AN ANIMATED BACKGROUND.
     //
@@ -1839,6 +2004,11 @@ static void draw_custom(const struct tm *ti) {
     const float minAng = minute_angle_now(ti);
     const float hrAng  = hour_angle_now(ti);
     s_layUse = layers_tick(minAng, hrAng, layers_spreadable());
+    // A full face: every wheel where the wall clock has it, and a note of what this face is,
+    // so a wheel turning before the next tick can be repainted into it (tick_cb).
+    gears_sync();
+    s_fullUsedLayers = s_layUse;
+    s_fullTm = *ti; s_fullBuf = s_buf; s_fullBg = s_bgFrame;
 #if defined(ESP_PLATFORM)
     const uint32_t t0 = micros();
     compose_custom(ti, -1, true);
@@ -1863,6 +2033,7 @@ static void draw_custom(const struct tm *ti) {
 #else
     compose_custom(ti, -1, true);
 #endif
+    memcpy(s_lastFullAng, s_lastAng, sizeof(s_lastFullAng));
     s_layUse = false;   // never leaks into the sweep's own partial composes
 }
 
@@ -2165,6 +2336,10 @@ static uint32_t sweep_period() {
 static bool nomin_cache_usable();
 
 static lv_color_t *s_under = nullptr;
+// The hand angles {hour, minute, second} each cache is a picture of, for repainting a turned
+// wheel's box into it without a seam. The second is unused: neither cache holds that hand.
+static float s_underAng[3] = { 0, 0, 0 };
+static float s_noMinAng[3] = { 0, 0, 0 };
 // The dial with NO minute hand on it, and nothing above the minute hand either.
 //
 // s_under is rebuilt whenever the minute hand has to creep a pixel, which on a long hand is
@@ -2415,12 +2590,16 @@ static bool rebuild_under(const struct tm *ti) {
         // happened before this existed, so the clock is slower and not wrong.
     }
     clip_reset();
+    // Both caches hold the wheels, so both are built at the same, current, angles.
+    gears_sync();
+    s_gearPendOn = false;   // the frame after this repaints everything anyway
     // The lower cache first, from the same compose: stop below the minute hand, keep that,
     // then carry on up to the second hand for s_under. Two memcpys and one compose rather
     // than two composes.
     if (s_noMin && nomin_cache_usable()) {
         compose_custom(ti, 1, false);
         memcpy(s_noMin, s_buf, (size_t)SCREEN_W * SCREEN_H * sizeof(lv_color_t));
+        memcpy(s_noMinAng, s_lastAng, sizeof(s_noMinAng));
         s_noMinHr = ti->tm_hour;
         s_noMinHrAng = hour_angle_now(ti);
         s_noMinValid = true;
@@ -2428,6 +2607,7 @@ static bool rebuild_under(const struct tm *ti) {
     clip_reset();
     compose_custom(ti, 2, false);
     memcpy(s_under, s_buf, (size_t)SCREEN_W * SCREEN_H * sizeof(lv_color_t));
+    memcpy(s_underAng, s_lastAng, sizeof(s_underAng));
     s_underFor = s_buf;
     s_underHr = ti->tm_hour;
     s_underMin = ti->tm_min;
@@ -2652,6 +2832,7 @@ static bool refresh_minute(const struct tm *ti, float ang) {
     }
     clip_reset();
     s_prevMinAng = ang;
+    s_underAng[1] = ang;   // s_under now holds the minute hand here
     s_underMin = ti->tm_min;
     s_underMins = (float)ti->tm_min + (float)ti->tm_sec / 60.0f;
     // The next sweep frame repaints its whole box rather than trusting what was in s_buf
@@ -2660,6 +2841,46 @@ static bool refresh_minute(const struct tm *ti, float ang) {
     s_fullNext = true;
     lv_obj_invalidate_area(s_canvas, &box);
     return true;
+}
+
+// ---- repainting a turned wheel's box (THEME_CAPS 59) -------------------------------------
+//
+// One compose, confined to the box, at the hand angles the target was built with.
+static void compose_box(const struct tm *ti, const lv_area_t &b, int stopKind, bool glass,
+                        const float *angs, bool useLayers) {
+    clip_reset();
+    s_clipX0 = b.x1; s_clipY0 = b.y1; s_clipX1 = b.x2; s_clipY1 = b.y2;
+    s_angOv = angs;
+    s_layUse = useLayers;
+    compose_custom(ti, stopKind, glass);
+    s_layUse = false;
+    s_angOv = nullptr;
+    clip_reset();
+}
+
+static void copy_box(lv_color_t *dst, const lv_area_t &b) {
+    const size_t n = (size_t)(b.x2 - b.x1 + 1) * sizeof(lv_color_t);
+    for (int y = b.y1; y <= b.y2; ++y) memcpy(&dst[y * SCREEN_W + b.x1], &s_buf[y * SCREEN_W + b.x1], n);
+}
+
+// A sweeping dial: the box into both caches, then left for the next sweep frame to put on
+// the glass. s_buf is scratch here; the sweep frame that follows restores it from s_under.
+static void gears_into_caches(const struct tm *ti, const lv_area_t &b) {
+    if (s_noMin && s_noMinValid && nomin_cache_usable()) {
+        compose_box(ti, b, 1, false, s_noMinAng, false);
+        copy_box(s_noMin, b);
+    }
+    compose_box(ti, b, 2, false, s_underAng, false);
+    copy_box(s_under, b);
+    if (s_gearPendOn) area_join(s_gearPend, b); else s_gearPend = b;
+    s_gearPendOn = true;
+}
+
+// A ticking dial: the box straight onto the glass, as the last full face drew everything
+// else (the same hand angles, and the cached hand layers if it used them).
+static void gears_onto_face(const struct tm *ti, const lv_area_t &b) {
+    compose_box(ti, b, -1, true, s_lastFullAng, s_fullUsedLayers && s_layValid);
+    lv_obj_invalidate_area(s_canvas, &b);
 }
 
 // One frame of sweep: restore the hand's box out of the cache, turn the hand into it, put
@@ -2676,6 +2897,12 @@ static void sweep_frame(float secs) {
     if (s_prevSecValid) area_join(box, s_prevSec);
     s_prevSec = hand_box(2, ang);
     s_prevSecValid = true;
+    // A wheel that turned since the last frame has already been repainted into s_under (see
+    // gears_into_caches); its box rides along with this frame's, so the glass catches up in
+    // the same pass that moves the hand, and nowhere else is touched.
+    const bool gearPend = s_gearPendOn;
+    const lv_area_t gearBox = s_gearPend;
+    if (gearPend) { area_join(box, gearBox); s_gearPendOn = false; }
 
     s_clipX0 = box.x1; s_clipY0 = box.y1; s_clipX1 = box.x2; s_clipY1 = box.y2;
 
@@ -2712,6 +2939,13 @@ static void sweep_frame(float secs) {
             }
         } else {
             lo = box.x1; hi = box.x2;
+        }
+        // One run per row, so a row the wheel and the hand both cross restores the stretch
+        // between them as well. Restoring and re-glassing a pixel that did not change gives
+        // back the same pixel, so the cost is a little copying and never a wrong colour.
+        if (gearPend && y >= gearBox.y1 && y <= gearBox.y2) {
+            if (gearBox.x1 < lo) lo = gearBox.x1;
+            if (gearBox.x2 > hi) hi = gearBox.x2;
         }
         if (lo < box.x1) lo = box.x1;
         if (hi > box.x2) hi = box.x2;
@@ -2824,8 +3058,8 @@ static void sweep_frame(float secs) {
     }
     clip_reset();
     // The box only. Invalidating the whole canvas would hand back every pixel this exists to
-    // avoid touching.
-    lv_obj_invalidate_area(s_canvas, &box);
+    // avoid touching. (No canvas only in the self-test's own buffer.)
+    if (s_canvas) lv_obj_invalidate_area(s_canvas, &box);
 
     // THE WORK, not the interval between frames.
     //
@@ -3139,6 +3373,13 @@ static void tick_cb(lv_timer_t * /*t*/) {
     }
 
     if (sweep_possible()) {
+        // THEME_CAPS 59. A wheel that has turned is repainted into the caches inside its own
+        // box, and rides along with this tick's sweep frame onto the glass. When the caches
+        // are about to be rebuilt anyway (below), that rebuild picks the new angles up.
+        if (gears_on() && gear_partial_ok() && s_under && s_underFor == s_buf && s_underMins >= 0.0f) {
+            lv_area_t gb;
+            if (gears_advance(gb)) gears_into_caches(&ti, gb);
+        }
         // The cache holds the hour and minute hands, so it has to be recomposed before
         // either of them is visibly out of date. On a railway dial that is once a whole
         // minute and the hand steps, which is the design. Everywhere else it is roughly
@@ -3324,7 +3565,21 @@ static void tick_cb(lv_timer_t * /*t*/) {
     // hand it drives still steps once. Drawing four times a second would also cost four full
     // composes, which is the whole of this screen's budget spent on frames identical to each
     // other. Unchanged at beat 1, so no existing theme draws any differently.
-    redraw(&ti);
+    //
+    // THEME_CAPS 59. Between those once-a-second faces a ticking dial with turning wheels
+    // wakes at the wheels' own rate, and those wakes repaint only the wheels' boxes into the
+    // face that is already there. Anything else that changed (a new second, a background
+    // frame, a different canvas) is a full face, as it always was.
+    const bool gearWake = gears_on() && gear_partial_ok() && s_face == FACE_CUSTOM &&
+                          s_fullBuf == s_buf && s_fullBg == s_bgFrame &&
+                          ti.tm_sec == s_fullTm.tm_sec && ti.tm_min == s_fullTm.tm_min &&
+                          ti.tm_hour == s_fullTm.tm_hour;
+    if (gearWake) {
+        lv_area_t gb;
+        if (gears_advance(gb)) gears_onto_face(&ti, gb);
+    } else {
+        redraw(&ti);
+    }
 
     // AIM THE NEXT FRAME AT THE BEAT ITSELF.
     //
@@ -3380,6 +3635,15 @@ static void tick_cb(lv_timer_t * /*t*/) {
         if (ba.frames > 0 && (ba.loop || bg_anim_playing())) {
             const uint32_t need = 1000u / (uint32_t)(ba.fps < 1 ? 1 : ba.fps);
             if (need < ms) ms = need;   // the sooner of the two deadlines
+        }
+        // The period FULL faces arrive at, before the wheels shorten the wake. The hand
+        // layers decide from this whether a rebuild can ride on the frames (see
+        // layers_spreadable): a wheel wake draws no hands, so it must not count as one.
+        s_facePeriod = ms;
+        if (gears_on() && gear_partial_ok()) {
+            const int f = theme_style::clock().gearFps;
+            const uint32_t gearMs = 1000u / (uint32_t)(f < 1 ? 1 : f);
+            if (gearMs < ms) ms = gearMs;
         }
         s_set_tick_period(ms);
     }
@@ -3569,6 +3833,126 @@ long clockview::layerDiffersBy(int *worstOut, int *wx, int *wy) {
     return count;
 }
 
+// Pixels that differ by more than `levels` in any 565 channel. A hand's stepped blit lands a
+// level apart depending on where its row starts, which is what a box boundary changes; that is
+// not something an eye can find. A seam is.
+static long visible_difference(const lv_color_t *a, const lv_color_t *b, int levels) {
+    long n = 0;
+    for (size_t i = 0; i < (size_t)SCREEN_W * SCREEN_H; ++i) {
+        if (a[i].full == b[i].full) continue;
+        const int a0 = a[i].full, b0 = b[i].full;
+        const int d[3] = { ((a0 >> 11) & 31) - ((b0 >> 11) & 31), (((a0 >> 5) & 63) - ((b0 >> 5) & 63)) / 2,
+                           (a0 & 31) - (b0 & 31) };
+        for (int c = 0; c < 3; ++c) if (d[c] > levels || d[c] < -levels) { ++n; break; }
+    }
+    return n;
+}
+
+bool clockview::gearCheck(long *seam, long *turned, long *gearUs, long *plainUs) {
+    *seam = *turned = *gearUs = *plainUs = -1;
+    if (!gears_on() || !custom_plate()) return false;
+    const theme_style::Clock &cs = theme_style::clock();
+    bool anyArt = false;
+    for (int i = 0; i < cs.gearN; ++i) if (custom_gear(i).data) anyArt = true;
+    if (!anyArt) return false;
+    // A canvas of its own when the harness has none: everything below writes s_buf only.
+    lv_color_t *const had = s_buf;
+    const size_t n = (size_t)SCREEN_W * SCREEN_H;
+    if (!s_buf) s_buf = (lv_color_t *)malloc(n * sizeof(lv_color_t));
+    lv_color_t *shot = (lv_color_t *)malloc(n * sizeof(lv_color_t));
+    lv_color_t *before = (lv_color_t *)malloc(n * sizeof(lv_color_t));
+    if (!s_buf || !shot || !before) { free(shot); free(before); if (!had) { free(s_buf); s_buf = had; } return false; }
+    struct tm ti;
+    time_for_face(&ti);
+    const float secs = (float)ti.tm_sec;
+    auto turn_all = [&](float by, lv_area_t &box) {
+        bool any = false;
+        for (int i = 0; i < cs.gearN; ++i) {
+            CustomSprite spr = custom_gear(i);
+            if (!spr.data || !cs.gear[i].show) continue;
+            s_gearAng[i] = fmodf(s_gearAng[i] + by * (i % 2 ? -1.0f : 1.0f) + 360.0f, 360.0f);
+            const lv_area_t b = gear_box(i, spr);
+            if (!any) box = b; else area_join(box, b);
+            any = true;
+        }
+    };
+    auto full_at = [&](const float *angs) {
+        clip_reset(); s_angOv = angs; compose_custom(&ti, -1, true); s_angOv = nullptr;
+    };
+    long worst = 0;
+    // 1. Sweeping: caches, one whole frame, then turn, repaint into the caches, one frame.
+    if (rebuild_under(&ti)) {
+        s_prevSec.x1 = 0; s_prevSec.y1 = 0; s_prevSec.x2 = SCREEN_W - 1; s_prevSec.y2 = SCREEN_H - 1;
+        s_prevSecValid = true;
+        sweep_frame(secs);
+        memcpy(before, s_buf, n * sizeof(lv_color_t));
+        uint32_t t0;
+        // What a frame costs when the FASTEST wheel has turned, which is the one that turns
+        // on every frame it is allowed; the slow ones add a repaint every few seconds.
+        int fast = -1;
+        for (int i = 0; i < cs.gearN; ++i)
+            if (custom_gear(i).data && cs.gear[i].show &&
+                (fast < 0 || fabsf(cs.gear[i].degPerSec) > fabsf(cs.gear[fast].degPerSec))) fast = i;
+        const float keep = s_gearAng[fast];
+        t0 = micros();
+        for (int k = 0; k < 20; ++k) sweep_frame(secs);
+        *plainUs = (long)(micros() - t0) / 20;
+        t0 = micros();
+        for (int k = 0; k < 20; ++k) {
+            s_gearAng[fast] = fmodf(s_gearAng[fast] + 0.6f, 360.0f);
+            gears_into_caches(&ti, gear_box(fast, custom_gear(fast)));
+            sweep_frame(secs);
+        }
+        *gearUs = (long)(micros() - t0) / 20;
+        s_gearAng[fast] = keep;
+        gears_into_caches(&ti, gear_box(fast, custom_gear(fast)));
+        sweep_frame(secs);
+        lv_area_t box;
+        turn_all(23.0f, box);
+        gears_into_caches(&ti, box);
+        sweep_frame(secs);
+        memcpy(shot, s_buf, n * sizeof(lv_color_t));
+        // Against the SWEEP's own picture of the same instant, caches rebuilt whole at the new
+        // angles, rather than against a full compose: the two paths already differ where the
+        // second hand's shadow crosses the hands above it (see "a sweep leaves the dial"),
+        // and that is not what this is asking about.
+        const bool frozeHere = !s_gearFreeze;
+        s_gearFreeze = true;
+        rebuild_under(&ti);
+        if (frozeHere) s_gearFreeze = false;
+        s_prevSec.x1 = 0; s_prevSec.y1 = 0; s_prevSec.x2 = SCREEN_W - 1; s_prevSec.y2 = SCREEN_H - 1;
+        s_prevSecValid = true;
+        sweep_frame(secs);
+        const long c = visible_difference(shot, s_buf, 1);
+        if (c > worst) worst = c;
+        long t = 0; worst_difference(before, s_buf, &t, nullptr, nullptr);
+        *turned = t;
+    }
+    // 2. Ticking: a full face, turn, the box onto it, against a full face of the new angles.
+    {
+        const float ref[3] = { s_lastAng[0], s_lastAng[1], s_lastAng[2] };
+        full_at(ref);
+        memcpy(s_lastFullAng, s_lastAng, sizeof(s_lastFullAng));
+        s_fullUsedLayers = false;
+        lv_area_t box;
+        turn_all(41.0f, box);
+        compose_box(&ti, box, -1, true, s_lastFullAng, false);
+        memcpy(shot, s_buf, n * sizeof(lv_color_t));
+        full_at(ref);
+        const long c = visible_difference(shot, s_buf, 1);
+        if (c > worst) worst = c;
+    }
+    *seam = worst;
+    // Leave nothing behind: the caches describe angles nobody asked for, so drop them.
+    s_underMin = -1; s_underMins = -1.0f; s_noMinValid = false; s_fullNext = true;
+    s_prevSecValid = false; s_gearPendOn = false; s_fullBuf = nullptr;
+    gears_sync();
+    free(shot); free(before);
+    if (!had) { free(s_buf); s_buf = nullptr; s_underFor = nullptr; }
+    clip_reset();
+    return true;
+}
+
 long clockview::sweepDiffersBy(int *wx, int *wy) {
     if (wx) *wx = -1;
     if (wy) *wy = -1;
@@ -3583,6 +3967,10 @@ long clockview::sweepDiffersBy(int *wx, int *wy) {
     theme_style::Clock &style = const_cast<theme_style::Clock &>(theme_style::clock());
     const bool hadShadow = style.shadowOn;
     long worst = 0;
+    // The wheels hold still: these compare composes made at slightly different instants.
+    gears_sync();
+    s_gearFreeze = true;
+    struct Thaw { ~Thaw() { s_gearFreeze = false; } } thaw;
     for (int pass = 0; pass < 2; ++pass) {
         style.shadowOn = pass == 1 ? true : hadShadow;
         const long checks[3] = { sweep_drift_once(wx, wy),
@@ -3696,7 +4084,8 @@ static void apply_face() {
     // ...and what the last face COST. Nothing about how often this screen redraws is stored
     // with a design or carried between them: it is measured, here, from whatever is on the
     // glass now. A heavy dial must not leave a light one running at its pace.
-    s_sweepMs = 45.0f; s_tickPeriod = 0;
+    s_sweepMs = 45.0f; s_tickPeriod = 0; s_facePeriod = 0;
+    s_gearAngSet = false; s_gearPendOn = false; s_fullBuf = nullptr;
     retime();
     // Hand sprites belong to the aviator face only; draw_aviator() re-shows them.
     if (s_face != FACE_AVIATOR) {
@@ -3746,6 +4135,7 @@ void clockview::onEnter() {
         s_underMin = -1; s_underHr = -1; s_underMins = -1.0f;
         s_noMinValid = false;
         s_prevSecValid = false;
+        s_gearPendOn = false;
         s_prevMinAng = -1000.0f;
         s_fullNext = true;
         struct tm ti;

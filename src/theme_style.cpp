@@ -656,6 +656,37 @@ void load() {
                     s_clock.shadowDY = sh["dy"] | 0;
                 }
             }
+            // THEME_CAPS 59, the turning wheels. Clamped rather than trusted: the count decides
+            // how many files are decoded into PSRAM, and the rate how often the dial repaints.
+            // A wheel whose file theme.json does not declare is never decoded (the loader asks
+            // hasAsset), so a picture left on the card by an older push is never turned.
+            if (doc["gearFps"].is<int>()) s_clock.gearFps = clampi(doc["gearFps"].as<int>(), 1, 30);
+            if (doc["gearStepDeg"].is<float>()) {
+                const float v = doc["gearStepDeg"].as<float>();
+                s_clock.gearStepDeg = v < 0.1f ? 0.1f : (v > 10.0f ? 10.0f : v);
+            }
+            JsonArrayConst gears = doc["gears"].as<JsonArrayConst>();
+            if (!gears.isNull()) {
+                int n = 0;
+                for (JsonVariantConst g : gears) {
+                    if (n >= GEAR_MAX) break;
+                    const char *f = g["file"] | "";
+                    if (!f[0] || strlen(f) >= sizeof(s_clock.gear[0].file)) continue;
+                    Gear &d = s_clock.gear[n];
+                    d = Gear{};
+                    strlcpy(d.file, f, sizeof(d.file));
+                    d.show      = g["show"] | true;
+                    d.pivotX    = clampi(g["pivotX"] | 0, 0, 465);
+                    d.pivotY    = clampi(g["pivotY"] | 0, 0, 465);
+                    d.x         = clampi(g["x"] | 233, -233, 699);
+                    d.y         = clampi(g["y"] | 233, -233, 699);
+                    const float r = g["degPerSec"] | 0.0f;
+                    d.degPerSec = r < -720.0f ? -720.0f : (r > 720.0f ? 720.0f : r);
+                    d.phase     = g["phase"] | 0.0f;
+                    ++n;
+                }
+                s_clock.gearN = n;
+            }
         }
     }
     {

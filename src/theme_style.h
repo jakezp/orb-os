@@ -436,7 +436,27 @@ namespace theme_style {
 //      this level ignores the file and every one of those assets and keeps that stock look,
 //      so Studio should warn rather than refuse: nothing is drawn wrong, it is just not
 //      dressed.
-constexpr int THEME_CAPS = 58;
+//  59  turning wheels on the clock (Clock::gears): up to GEAR_MAX images a theme cuts out of
+//      its own movement, each turned about its own pivot at a constant rate tied to the wall
+//      clock (degPerSec, signed, so meshing wheels turn opposite ways; 0.1 is the minute
+//      hand's 6 degrees a minute, 6 the seconds). Drawn directly above the plate and below
+//      everything else, in the order listed, and only ever repainted inside their own boxes,
+//      so a sweeping second hand keeps its rate. Absent on every theme before this, and an
+//      Orb below this level draws the still plate, which already shows the same wheels.
+constexpr int THEME_CAPS = 59;
+
+// The most turning wheels a clock design may name (THEME_CAPS 59). Each is one rotate-and-
+// blend inside its own box, so this bounds the work as well as the PSRAM.
+constexpr int GEAR_MAX = 6;
+
+struct Gear {
+    bool  show      = false;
+    char  file[28]  = "";        // a PNG the theme declares in theme.json "assets"
+    int   pivotX    = 0, pivotY = 0;     // the turning point, in the image's own pixels
+    int   x         = 233, y    = 233;   // where that point sits on the dial
+    float degPerSec = 0.0f;      // signed: positive is clockwise
+    float phase     = 0.0f;      // degrees at local midnight
+};
 
 // The most extra background frames a theme may name. Not a storage limit, which Studio
 // enforces in bytes because only Studio knows the resolution: this is the ceiling on how
@@ -522,6 +542,13 @@ struct Clock {
     Hand      hand[5];                        // 0=hour 1=minute 2=second 3=static1 4=static2
     int       order[5] = { 3, 4, 0, 1, 2 };   // back-to-front draw order, kind indices
     int       orderN   = 5;
+    // THEME_CAPS 59. Turning wheels between the plate and everything above it. gearN 0 is a
+    // still movement, which is every theme before this. gearFps caps how often they are
+    // repainted and gearStepDeg how far one must have turned before it is worth repainting.
+    Gear      gear[GEAR_MAX];
+    int       gearN       = 0;
+    int       gearFps     = 10;
+    float     gearStepDeg = 0.5f;
     // Shadows cast by ONE light that does not move with the hands.
     //
     // The hand's own sprite cannot carry this: a shadow painted into it turns with the
