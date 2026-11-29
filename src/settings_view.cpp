@@ -2868,6 +2868,20 @@ void settingsview::destroy() {
     if (s_wifiTimer)   { lv_timer_del(s_wifiTimer);   s_wifiTimer   = nullptr; }
     settings_text::release();
     settings_art_release();
+    // fit_label() keeps each wheel row's full text on the label's user data, and LVGL
+    // does not free user data when it deletes an object. Without this, every rebuild after
+    // an eviction leaked one copy of every row's text.
+    {
+        struct { lv_obj_t **a; int n; } lists[] = {
+            { s_items, ITEM_COUNT }, { s_dspItems, DSP_COUNT }, { s_sndItems, SND_COUNT },
+            { s_unitsItems, UNIT_COUNT }, { s_rangeItems, RNG_COUNT }, { s_lmItems, LM_COUNT },
+            { s_chimeSelItems, CHIME_UI_MAX + 1 }, { s_themeSelItems, APP_THEME_COUNT + 1 },
+            { s_designItems, theme_select::MAX_THEMES + 1 }, { s_xItems, X_MAX },
+        };
+        for (auto &l : lists)
+            for (int i = 0; i < l.n; ++i)
+                if (l.a[i]) { free(lv_obj_get_user_data(l.a[i])); lv_obj_set_user_data(l.a[i], nullptr); }
+    }
     if (s_screen) { lv_obj_del(s_screen); s_screen = nullptr; }
     s_aboutImg = nullptr;
     s_aboutPage = nullptr;
