@@ -11,6 +11,12 @@
 //             only if they match, which is what stops a machine in the middle.
 //   requests  HMAC-SHA256(K) over method, target, a strictly increasing counter, the time and
 //             a hash of the body. Replies come back signed the same way and are checked.
+//   routes    (the full list, statuses and fields are in OrbProtocol.swift)
+//             POST /orb/v1/warm?provider=&new=1  as listening starts; answers at once
+//             POST /orb/v1/ask?provider=&new=1&stream=1  the WAV; with stream=1 the reply comes
+//                  as soon as part 0 is being voiced: {audio, parts:-1, answer so far}
+//             GET  /orb/v1/audio/<id>/<k>  part k as 16 kHz PCM; a signed 204 past the last one
+//             GET  /orb/v1/answer/<id>[?wait=0]  the final text once the model is done
 //
 // K, the device id and the counter live in NVS. The counter is reserved in blocks so it never
 // repeats across a reboot without writing flash on every request.

@@ -250,7 +250,7 @@ void run_question() {
     set_stage(Stage::Thinking);
     status("Thinking...");
     char target[64];
-    snprintf(target, sizeof(target), "/orb/v1/ask?provider=%s%s", ALL[s_provider].id, s_fresh ? "&new=1" : "");
+    snprintf(target, sizeof(target), "/orb/v1/ask?provider=%s%s&stream=1", ALL[s_provider].id, s_fresh ? "&new=1" : "");
     uint8_t *reply = nullptr; size_t rlen = 0;
     const uint32_t t0 = millis();
     const int st = dave_link::request("POST", target, wav, 44 + (size_t)got * 2, "audio/wav", &reply, &rlen, 90000);
@@ -280,34 +280,53 @@ void run_question() {
     set_text(s_t->a, sizeof(s_t->a), a);
     if (!clip[0]) { status(""); set_stage(Stage::Answered); return; }
 
-    // The spoken answer, a sentence at a time: part k plays while part k+1 is fetched, so the
-    // Orb starts talking as soon as Dave has voiced the first sentence. An older Dave sends one
-    // clip with no "parts" count.
+    // The spoken answer, a part at a time: part k plays while part k+1 is fetched, so the Orb
+    // starts talking as soon as Dave has voiced the first part. A streamed answer ("parts":-1)
+    // is still being written when this starts: its parts come until a signed 204, and the
+    // final text after them. An older Dave sends a part count, or one clip with none.
     const int parts = reply_parts;
-    auto fetch = [&](int k, uint8_t **buf, size_t *n) -> bool {
+    const bool streamed = parts < 0;
+    auto fetch = [&](int k, uint8_t **buf, size_t *n) -> int {
         char path[64];
-        if (parts > 0) snprintf(path, sizeof(path), "/orb/v1/audio/%s/%d", clip, k);
+        if (parts != 0) snprintf(path, sizeof(path), "/orb/v1/audio/%s/%d", clip, k);
         else snprintf(path, sizeof(path), "/orb/v1/audio/%s", clip);
         const int vs = dave_link::request("GET", path, nullptr, 0, nullptr, buf, n, 50000);
-        if (vs == 200 && *buf && *n >= 2) return true;
+        if (vs == 200 && *buf && *n >= 2) return 200;
         dave_link::release(*buf); *buf = nullptr; *n = 0;
-        Serial.printf("[assist] voice part %d: %d\n", k, vs);
-        return false;
+        if (vs != 204) Serial.printf("[assist] voice part %d: %d\n", k, vs);
+        return vs == 200 ? -1 : vs;
+    };
+    // The answer's text from Dave (streamed answers): wait = until the model is done.
+    auto update_text = [&](bool wait) {
+        char path[64];
+        snprintf(path, sizeof(path), "/orb/v1/answer/%s%s", clip, wait ? "" : "?wait=0");
+        uint8_t *r = nullptr; size_t n = 0;
+        const int as = dave_link::request("GET", path, nullptr, 0, nullptr, &r, &n, wait ? 30000 : 4000);
+        char *t = (char *)ps(sizeof(Texts::a));           // PSRAM: the dave task's stack is small
+        if (as == 200 && r && t && json_text(r, n, "answer", t, sizeof(Texts::a)) && t[0]) set_text(s_t->a, sizeof(s_t->a), t);
+        if (wait && as == 200 && r) {
+            Serial.printf("[assist] dave: llm %d, tts0 %d, first part %d ms, %d part(s)\n", json_int(r, n, "llm"),
+                          json_int(r, n, "tts0"), json_int(r, n, "firstPart"), json_int(r, n, "parts"));
+        }
+        if (t) heap_caps_free(t);
+        dave_link::release(r);
     };
     const int total = parts > 0 ? parts : 1;
     uint8_t *cur = nullptr, *next = nullptr; size_t curLen = 0, nextLen = 0;
     const uint32_t tv = millis();
-    if (!fetch(0, &cur, &curLen)) { status(""); set_stage(Stage::Answered); return; }
+    if (fetch(0, &cur, &curLen) != 200) {
+        if (streamed) update_text(false);
+        status(""); set_stage(Stage::Answered); return;
+    }
     const uint32_t tPart = millis();
-    Serial.printf("[assist] first voice part after %lu ms; %d part(s)\n", (unsigned long)(tPart - tv), total);
+    Serial.printf("[assist] first voice part after %lu ms; %s\n", (unsigned long)(tPart - tv), streamed ? "streamed" : "fixed parts");
     bool timed = false;
     set_stage(Stage::Speaking);
     status("");
     s_stop = false;
     audio_set_voice_level(s_voiceVol);
-    for (int k = 0; k < total && cur; ++k) {
+    for (int k = 0; cur; ++k) {
         audio_play_pcm_mono(cur, curLen, true);
-        if (k + 1 < total && !s_stop) fetch(k + 1, &next, &nextLen);    // while this one plays
         if (!timed) {
             // The first sound, and where every millisecond before it went, measured from the
             // end of speech: the pause that ended the question, then the request (connect,
@@ -321,6 +340,11 @@ void run_question() {
                           (unsigned long)(tReply - speechEnd), (unsigned long)(tPart - speechEnd), (unsigned long)(heard - speechEnd));
             timed = true;
         }
+        // While this one plays: the next part, and for a streamed answer the text so far.
+        if ((streamed || k + 1 < total) && !s_stop) {
+            // (Only while it is still playing, so the text never delays the next part.)
+            if (fetch(k + 1, &next, &nextLen) == 200 && streamed && audio_pcm_playing(cur)) update_text(false);
+        }
         const uint32_t until = millis() + (uint32_t)(curLen / 32) + 3000;
         while (audio_pcm_playing(cur) && !s_stop && s_open && millis() < until) vTaskDelay(pdMS_TO_TICKS(20));
         audio_release_pcm(cur);
@@ -330,6 +354,8 @@ void run_question() {
     }
     dave_link::release(cur);
     audio_set_voice_level(-1);
+    // The whole answer on screen, once the model is done (at once if it was stopped).
+    if (streamed && s_open) update_text(!s_stop);
     s_quietUntil = millis() + 1200;
     if (s_volChanged) { s_volChanged = false; s_saveVol = true; }
     // Heard all the way through (not stopped with a push, screen still up): listen once more,
