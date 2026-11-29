@@ -2740,8 +2740,10 @@ int main(int argc, char **argv) {
                                    snap("password");
                 turn(7); settingsview::onPress(); turn(-1); settingsview::onPress();
                                    snap("password-typed");
-                turn(-60); turn(-2);
-                                   snap("password-ok");
+                // OK on a fresh strip: it starts at the first key and wraps, so two detents
+                // left are Back and then OK.
+                open(6); settingsview::onPress(); pump(1200); settingsview::onPress(); pump(300);
+                turn(-2);          snap("password-ok");
                 settingsview::onPress();
                                    snap("wifi-status");
                 open(7);           snap("assistant");
