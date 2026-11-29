@@ -400,6 +400,9 @@ void custom_sprite_release() {
         s_hand[i] = nullptr; s_handW[i] = 0; s_handH[i] = 0;
     }
     s_plateTried = s_overlayTried = s_splashOvTried = false;
-    for (int i = 0; i < 5; ++i) s_handTried[i] = false;
+    // Every slot, shadows included. This said 5, from before the shadows took slots 5-7, so
+    // after the first trip away from the clock the shadows were freed and never decoded
+    // again: tried, and nothing there.
+    for (int i = 0; i < SLOTS; ++i) s_handTried[i] = false;
     if (freed) Serial.printf("[custom_sprite] released ~%u KB of decoded PSRAM in %u ms\n", (unsigned)(freed / 1024), (unsigned)(millis() - t0));
 }
