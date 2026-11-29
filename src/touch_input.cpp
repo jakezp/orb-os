@@ -1,17 +1,29 @@
 #include "touch_input.h"
-#if defined(ESP_PLATFORM)
-#include <Arduino.h>
+// The gesture rules below are shared by the device and the browser simulator
+// (tools/build_web.sh), which feeds them the page's mouse or finger through
+// touch_input::webPointer() instead of the CST9217. Only where the samples come from, the
+// clock, and the panel rotation differ; what a tap, a drag and a swipe mean is this one
+// copy, so a gesture that behaves in the browser behaves the same on the glass.
+#if defined(ESP_PLATFORM) || defined(__EMSCRIPTEN__)
 #include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "config.h"
-#include "touch_cst9217.h"
 #include "input_router.h"
 #include "app_shell.h"
 #include "radar_view.h"
 #include "ui.h"
-#include "display.h"
 #include "update_ui.h"
 #include "knob_help.h"
 #include "wind_notice.h"
+#if defined(ESP_PLATFORM)
+#include <Arduino.h>
+#include "touch_cst9217.h"
+#include "display.h"
+#else
+#include <emscripten.h>
+#endif
 
 namespace {
 
@@ -44,10 +56,35 @@ const char *s_last = "none";
 
 bool scrolling_screen() { return app_shell::browsing() || app_shell::captured(); }
 
+#if defined(ESP_PLATFORM)
+uint32_t now_ms() { return millis(); }
+bool read_point(uint16_t *x, uint16_t *y) { return touch_read(x, y); }
+void note_activity() { display::noteActivity(); }
+#else
+// The browser build: the page's pointer, as webPointer() last left it, already in the
+// 466 px coordinates the UI is drawn in. Read on the same 15 ms poll as the panel. A press
+// is latched until one poll has seen it: a trackpad's tap-to-click can go down and up inside
+// 15 ms, and a finger on glass never does.
+bool     s_webDown = false, s_webLatched = false;
+uint16_t s_webX = 0, s_webY = 0;
+uint32_t now_ms() { return (uint32_t)emscripten_get_now(); }
+bool read_point(uint16_t *x, uint16_t *y) {
+    *x = s_webX; *y = s_webY;
+    const bool down = s_webDown || s_webLatched;
+    s_webLatched = false;
+    return down;
+}
+void note_activity() {}   // the simulator never dims
+#endif
+
 // Panel coordinates to the coordinates the UI was drawn in. display::setRotation turns the
 // picture clockwise by any angle, so a point on the glass is the drawn point turned the
 // same way; turning it back finds what is under the finger.
 void to_ui(int &x, int &y) {
+#if !defined(ESP_PLATFORM)
+    (void)x; (void)y;   // the simulator's picture is never rotated
+    return;
+#else
     const uint16_t deg = display::rotation();
     if (deg == 0) return;
     const float r = -deg * (float)M_PI / 180.0f;
@@ -55,6 +92,7 @@ void to_ui(int &x, int &y) {
     const float dx = x - cx, dy = y - cy;
     x = (int)lroundf(cx + dx * cosf(r) - dy * sinf(r));
     y = (int)lroundf(cy + dx * sinf(r) + dy * cosf(r));
+#endif
 }
 
 void on_tap(int x, int y) {
@@ -87,7 +125,9 @@ void on_release(uint32_t now) {
 }  // namespace
 
 void touch_input::begin() {
+#if defined(ESP_PLATFORM)
     touch_begin();
+#endif
 }
 
 bool touch_input::poll(bool screenIdle) {
@@ -97,12 +137,12 @@ bool touch_input::poll(bool screenIdle) {
         (app_shell::browsing() || app_shell::index() != app_shell::APP_FLIGHT))
         ui_touch_card_hide();
 
-    const uint32_t now = millis();
+    const uint32_t now = now_ms();
     if (now - s_lastPoll < POLL_MS) return s_down;
     s_lastPoll = now;
 
     uint16_t rx, ry;
-    const bool pressed = touch_read(&rx, &ry);
+    const bool pressed = read_point(&rx, &ry);
     if (pressed) {
         int x = rx, y = ry;
         to_ui(x, y);
@@ -129,7 +169,7 @@ bool touch_input::poll(bool screenIdle) {
                 s_yRef += steps * DETENT_PX;
                 s_scrolled = true;
                 s_detents += abs(steps); s_last = "scroll";
-                display::noteActivity();
+                note_activity();
                 input_router::dispatch(steps, false);
             }
         }
@@ -142,6 +182,21 @@ bool touch_input::poll(bool screenIdle) {
     return true;
 }
 
+#if defined(__EMSCRIPTEN__)
+void touch_input::webPointer(bool down, int x, int y) {
+    if (down && !s_webDown) s_webLatched = true;
+    s_webDown = down;
+    s_webX = (uint16_t)(x < 0 ? 0 : (x >= SCREEN_W ? SCREEN_W - 1 : x));
+    s_webY = (uint16_t)(y < 0 ? 0 : (y >= SCREEN_H ? SCREEN_H - 1 : y));
+}
+void touch_input::describe(char *out, unsigned cap) {
+    snprintf(out, cap, "down %d  at %d,%d (start %d,%d)\n"
+             "touches %lu  taps %lu  swipes %lu  detents %lu  last %s\n",
+             s_down ? 1 : 0, s_x, s_y, s_x0, s_y0,
+             (unsigned long)s_touches, (unsigned long)s_taps, (unsigned long)s_swipes,
+             (unsigned long)s_detents, s_last);
+}
+#else
 void touch_input::describe(char *out, unsigned cap) {
     uint8_t raw[10]; uint32_t bus, bad, reads;
     touch_debug(raw, &bus, &bad, &reads);
@@ -165,6 +220,7 @@ void touch_input::describe(char *out, unsigned cap) {
              (unsigned long)s_touches, (unsigned long)s_taps, (unsigned long)s_swipes,
              (unsigned long)s_detents, s_last);
 }
+#endif
 
 #else
 void touch_input::describe(char *out, unsigned cap) { if (cap) out[0] = 0; }

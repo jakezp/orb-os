@@ -1,5 +1,6 @@
 #pragma once
-// Touchscreen gestures, mapped onto what the knob already does. Device only.
+// Touchscreen gestures, mapped onto what the knob already does. The device, and the
+// browser simulator (tools/build_web.sh) with the mouse standing in for a finger.
 //
 // The Orb was designed knob-first and still is: every screen works from the knob alone, and
 // nothing here adds a capability the knob lacks. Touch is a second way to make the same
@@ -21,4 +22,9 @@ namespace touch_input {
     bool poll(bool screenIdle);
     // One line per field, for the /touch diagnostics route.
     void describe(char *out, unsigned cap);
+#if defined(__EMSCRIPTEN__)
+    // Browser simulator only: where the page's pointer is (466 px UI coordinates) and
+    // whether it is down. poll() reads it on the same schedule it reads the panel.
+    void webPointer(bool down, int x, int y);
+#endif
 }
