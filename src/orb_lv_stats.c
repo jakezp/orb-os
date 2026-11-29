@@ -18,6 +18,11 @@
 #include <stdint.h>
 #include "lv_psram_alloc.h"   // the bucket count, so the two cannot drift apart
 
+#ifdef ESP_PLATFORM
+// See orb_lv_ext_depth in lv_psram_alloc.h. Always compiled, unlike the census below.
+volatile int orb_lv_ext_depth = 0;
+#endif
+
 #if ORB_LV_STATS
 // Live allocations, by requested size. Bucket 0 is everything under 64 bytes and each
 // bucket after it covers twice the span of the one before, so the eight read:

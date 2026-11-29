@@ -4,6 +4,7 @@
 #ifdef ARDUINO
 #include <Arduino.h>
 #include <esp_partition.h>
+#include <esp_heap_caps.h>
 #include <esp_spi_flash.h>
 #include "theme_select.h"   // activeSlug() — find_active()'s implicit first argument
 
@@ -72,7 +73,10 @@ const esp_partition_t *s_part   = nullptr;
 const void            *s_mapped = nullptr;      // whole partition, memory-mapped
 esp_partition_mmap_handle_t s_map = 0;
 Header                 s_hdr    = {};
-Entry                  s_index[MAX_ENTRIES];
+// 8 KB, in PSRAM: internal RAM is what WiFi and TLS run short of, and this is read a
+// handful of times per screen build. esp_partition_write() bounces a PSRAM source through
+// internal RAM itself, so commit() can still write it straight out.
+Entry                 *s_index  = nullptr;
 bool                   s_ready  = false;
 
 // Install-run state (RAM only until commit).
@@ -127,6 +131,13 @@ bool load_index() {
 
 bool begin() {
     if (s_ready) return s_hdr.count > 0;
+    if (!s_index)
+        s_index = (Entry *)heap_caps_calloc(MAX_ENTRIES, sizeof(Entry), MALLOC_CAP_SPIRAM);
+    if (!s_index) {   // no index, no partition: every caller takes the SD path
+        Serial.println("[theme_art] no PSRAM for the index — SD/PNG path only");
+        s_ready = true;
+        return false;
+    }
     s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
                                       (esp_partition_subtype_t)0x40, "themeart");
     if (!s_part) {

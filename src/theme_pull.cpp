@@ -9,6 +9,7 @@
 #ifdef ARDUINO
 #include <Arduino.h>
 #include <Preferences.h>
+#include <esp_heap_caps.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <SD.h>
@@ -94,11 +95,14 @@ bool http_to_file(const char *url, const char *path, uint32_t expect) {
     if (http.getSize() > 0) {
         // Sized answer: read it in 4 KB pieces, telling the update panel after each so its
         // twelve-second watchdog never mistakes a big file on slow WiFi for a dead transfer.
-        static uint8_t buf[4096];
+        // In PSRAM, made once: 4 KB of internal RAM is too dear to hold for a rare download.
+        constexpr size_t BUF = 4096;
+        static uint8_t *const buf = (uint8_t *)heap_caps_malloc(BUF, MALLOC_CAP_SPIRAM);
+        if (!buf) { f.close(); http.end(); SD.remove(part); return false; }
         WiFiClient *in = http.getStreamPtr();
         const uint32_t deadline = millis() + 60000;
         while ((uint32_t)n < expect && http.connected() && (int32_t)(millis() - deadline) < 0) {
-            const size_t got = in->readBytes(buf, sizeof(buf) < expect - n ? sizeof(buf) : expect - n);
+            const size_t got = in->readBytes(buf, BUF < expect - n ? BUF : expect - n);
             if (!got) { if (!in->available()) delay(5); continue; }
             if (f.write(buf, got) != got) { n = -1; break; }
             n += (int)got;

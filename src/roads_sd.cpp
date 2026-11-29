@@ -1,4 +1,5 @@
 #include "roads_sd.h"
+#include "psram.h"
 #include "coastline.h"   // geo_project_polylines_flat() — the shared projection/clip math
 #include <math.h>
 #include <string.h>
@@ -141,11 +142,15 @@ void th_close(TileFile &h) { if (h.f) fclose(h.f); }
 uint32_t g_ioMs = 0, g_projMs = 0;   // split of where a projection's time actually goes
 
 bool read_exact(TileFile &h, uint8_t *dst, size_t n) {
-    static uint8_t chunk[4096];   // internal RAM (DMA-safe); single-task use
+    // PSRAM (psram.h): the SD driver moves bytes through the SPI FIFO by CPU, not DMA, so
+    // the buffer need not be internal. Single-task use.
+    constexpr size_t CHUNK = 4096;
+    static uint8_t *const chunk = (uint8_t *)psram_calloc(CHUNK);
+    if (!chunk) return false;
     const uint32_t t0 = millis();
     size_t total = 0;
     while (total < n) {
-        const size_t want = (n - total) < sizeof(chunk) ? (n - total) : sizeof(chunk);
+        const size_t want = (n - total) < CHUNK ? (n - total) : CHUNK;
         const int r = th_read(h, chunk, want);
         if (r <= 0) return false;            // EOF or read error
         if (dst) memcpy(dst + total, chunk, (size_t)r);

@@ -1,4 +1,7 @@
 #include "app_shell.h"
+#if defined(ESP_PLATFORM)
+#include "lv_psram_alloc.h"   // orb_lv_ext_depth
+#endif
 #include "display.h"   // markInput — click-to-pixels timing
 #ifdef ARDUINO
 #include <Arduino.h>
@@ -320,7 +323,13 @@ namespace {
         App &a = s_apps[idx];
         if (a.screen) return true;
         if (!a.build) return false;
+#if defined(ESP_PLATFORM)
+        ++orb_lv_ext_depth;   // the screen's objects go to PSRAM: see lv_psram_alloc.h
         a.screen = a.build();
+        --orb_lv_ext_depth;
+#else
+        a.screen = a.build();
+#endif
         if (!a.screen) {
             Serial.printf("[shell] %s could not be built; staying put\n", a.name);
             diag::log("app %s build failed", a.name);

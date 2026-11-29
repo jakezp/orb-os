@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <SD.h>
+#include <esp_heap_caps.h>
 #include "sdcard.h"
 #else
 #include <cstdio>
@@ -248,12 +249,16 @@ int wipeAll() {
     }
     // Every folder under /themes, sentinel or not: a half-installed one is just as much in
     // the way of "brand new" as a finished one.
-    static char names[MAX_THEMES * 2][MAX_SLUG_LEN];
+    // PSRAM, made once: internal RAM is what WiFi runs short of, and this is rare work.
+    constexpr int NAMES_N = MAX_THEMES * 2;
+    static char (*const names)[MAX_SLUG_LEN] =
+        (char (*)[MAX_SLUG_LEN])heap_caps_malloc(NAMES_N * MAX_SLUG_LEN, MALLOC_CAP_SPIRAM);
+    if (!names) return 0;
     int count = 0;
     File dir = SD.open("/themes");
     if (dir && dir.isDirectory()) {
         File f = dir.openNextFile();
-        while (f && count < (int)(sizeof(names) / sizeof(names[0]))) {
+        while (f && count < NAMES_N) {
             if (f.isDirectory()) {
                 const char *nm = f.name();
                 const char *leaf = strrchr(nm, '/');
@@ -316,10 +321,13 @@ bool removeInstalled(const char *slug) {
         // Collect then delete. Removing entries while walking the same open directory
         // handle is where SD libraries differ from each other, and a half-walked delete is
         // exactly the state worth not inventing.
-        static char names[64][MAX_SLUG_LEN + 24];
+        constexpr int NAMES_N = 64;
+        static char (*const names)[MAX_SLUG_LEN + 24] = (char (*)[MAX_SLUG_LEN + 24])
+            heap_caps_malloc(NAMES_N * (MAX_SLUG_LEN + 24), MALLOC_CAP_SPIRAM);   // PSRAM, once
+        if (!names) { dir.close(); return false; }
         int count = 0;
         File f = dir.openNextFile();
-        while (f && count < (int)(sizeof(names) / sizeof(names[0]))) {
+        while (f && count < NAMES_N) {
             if (!f.isDirectory()) {
                 const char *nm = f.name();
                 const char *leaf = strrchr(nm, '/');

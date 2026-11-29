@@ -1,12 +1,14 @@
 #include "intel.h"
 #include <mutex>
 #include <string.h>
+#include "psram.h"
 
 // Written by the network task, read by LVGL on the UI core. Same handoff the weather
 // snapshot uses, and for the same reason: the fetch cannot touch the display, and a
 // half-copied headline is worse than an old one.
 static std::mutex s_mutex;
-static IntelSnapshot s_snapshot = {};
+// In PSRAM: at twenty items it is over 2 KB. See psram.h.
+static IntelSnapshot &s_snapshot = psram_static<IntelSnapshot>();
 
 void intel_store(const IntelSnapshot &snapshot) {
     std::lock_guard<std::mutex> lock(s_mutex);

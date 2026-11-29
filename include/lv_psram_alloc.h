@@ -179,9 +179,25 @@ static inline void orb_lv_note_free(void *p) {
 static const uint32_t orb_lv_zero_bucket[ORB_LV_NBUCKETS] = { 0 };
 #endif  // ORB_LV_STATS
 
+// Above zero while a lazily built screen (Settings, Assistant, Pet, Headlines) is being
+// constructed: every allocation then goes to PSRAM first, whatever its size. Settings alone
+// is ~900 small LVGL objects, about 30 KB, and the app shell keeps the last screen built
+// after you leave it, so it held a third of the internal heap while nobody looked at it
+// (measured 2026-11-29: 63 KB free before opening it, 19 KB after, 7 KB largest block).
+// Those objects are read when their screen draws, which a menu can afford from PSRAM; the
+// per-draw scratch that the threshold above keeps internal is allocated later, outside the
+// build, and is unaffected. Set by app_shell around each lazy build() (main loop only).
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern volatile int orb_lv_ext_depth;
+#ifdef __cplusplus
+}
+#endif
+
 static inline void *orb_lv_malloc(size_t size) {
     void *p;
-    if (size >= ORB_LV_BIG_ALLOC) {
+    if (size >= ORB_LV_BIG_ALLOC || orb_lv_ext_depth > 0) {
         p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!p) {
             p = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -209,7 +225,7 @@ static inline void *orb_lv_realloc(void *p, size_t size) {
     // pointer cannot be asked how big it was.
     orb_lv_note_free(p);
     void *q;
-    if (size >= ORB_LV_BIG_ALLOC) {
+    if (size >= ORB_LV_BIG_ALLOC || orb_lv_ext_depth > 0) {
         q = heap_caps_realloc(p, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!q) q = heap_caps_realloc(p, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     } else {

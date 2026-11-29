@@ -1,4 +1,5 @@
 #include "intel_view.h"
+#include "psram.h"
 #include "intel.h"
 #include "intel_client.h"
 #include "config.h"
@@ -1118,7 +1119,7 @@ bool intelview::fetchStep() {
 
     // Static, not a local: at twenty items this is over 2 KB, and the network task's stack
     // is not the place to find that out. Only this task ever touches it.
-    static IntelSnapshot snap;
+    static IntelSnapshot &snap = psram_static<IntelSnapshot>();   // PSRAM, see psram.h
     if (!intel_fetch(cfg.topic, cfg.source, cfg.count, snap)) return false;
     intel_store(snap);
     s_everFetched = true;

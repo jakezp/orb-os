@@ -1,4 +1,5 @@
 #include "orb_link.h"
+#include "psram.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -74,7 +75,7 @@ int  (*s_wifiStatus)(const char **) = nullptr;
 // Static, not stack: at 16 themes this is larger than is polite to put on the Arduino loop
 // task's stack, and only loop() ever touches it.
 constexpr size_t OUT_MAX = 2560;
-char   s_out[OUT_MAX];
+char  *s_out = (char *)psram_calloc(OUT_MAX);   // PSRAM, see psram.h
 size_t s_out_len  = 0;
 bool   s_out_full = false;
 

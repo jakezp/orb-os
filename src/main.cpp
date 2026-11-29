@@ -49,6 +49,7 @@
 #include "rtc_pcf85063.h"            // PCF85063 RTC (offline clock + date)
 #include "audio.h"                   // ES8311 alert pings
 #include "knob.h"                    // rotary encoder on the 8-pin header
+#include "psram.h"                   // psram_calloc: big buffers out of internal RAM
 #include "touch_input.h"             // touchscreen gestures, routed as knob input
 #include "web_auth.h"                // who may change this Orb over WiFi
 #include "dave_link.h"               // pairing and signed requests to Dave on the home Mac
@@ -3997,17 +3998,32 @@ void setup() {
         multi_heap_info_t hi;
         heap_caps_get_info(&hi, MALLOC_CAP_INTERNAL);
         char b[900];   // the theme-config fields pushed it past 640
+        // Every other task worth sizing, found by name, so a stack can be trimmed on
+        // evidence. The least each has had spare since boot, in bytes.
+        char others[320] = "";
+        static const char *const NAMES[] = { "dave", "wake", "tiT", "wifi", "sys_evt",
+                                             "arduino_events", "ipc0", "ipc1", "esp_timer" };
+        for (const char *nm : NAMES) {
+            TaskHandle_t h = xTaskGetHandle(nm);
+            if (!h) continue;
+            const size_t used = strlen(others);
+            snprintf(others + used, sizeof(others) - used, ",\"%s\":%u", nm,
+                     (unsigned)uxTaskGetStackHighWaterMark(h));
+        }
         snprintf(b, sizeof(b),
             "{\"internal\":{\"free_bytes\":%u,\"largest_free_block\":%u,"
             "\"free_blocks\":%u,\"allocated_blocks\":%u,\"total_blocks\":%u},"
-            "\"stack_free_bytes\":{\"adsb\":%u,\"audio\":%u,\"loop\":%u},"
+            "\"min_free_ever\":%u,"
+            "\"stack_free_bytes\":{\"adsb\":%u,\"audio\":%u,\"loop\":%u%s},"
             "\"radar_active\":%s}",
             (unsigned)hi.total_free_bytes, (unsigned)hi.largest_free_block,
             (unsigned)hi.free_blocks, (unsigned)hi.allocated_blocks,
             (unsigned)(hi.free_blocks + hi.allocated_blocks),
+            (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
             (unsigned)(g_adsbTaskHandle ? uxTaskGetStackHighWaterMark(g_adsbTaskHandle) : 0),
             (unsigned)audio_stack_free_bytes(),
             (unsigned)uxTaskGetStackHighWaterMark(nullptr),   // nullptr = the calling (loop) task
+            others,
             g_radarViewActive ? "true" : "false");
         g_web.send(200, "application/json", b);
     });
@@ -4159,11 +4175,12 @@ void setup() {
         // times every chunk. A 16-byte probe passing says little about a 400 KB plate.
         const int stressKb = g_web.hasArg("stress") ? g_web.arg("stress").toInt() : 0;
         if (stressKb > 0 && stressKb <= 4096) {
-            static uint8_t chunk[4096];
-            for (size_t i = 0; i < sizeof(chunk); ++i) chunk[i] = (uint8_t)(i * 31 + 7);
+            constexpr size_t CHUNK = 4096;
+            static uint8_t *const chunk = (uint8_t *)psram_calloc(CHUNK);   // psram.h
+            for (size_t i = 0; chunk && i < CHUNK; ++i) chunk[i] = (uint8_t)(i * 31 + 7);
             const uint32_t busy0 = orb_sd_busy_max_ms, err0 = orb_sd_write_errors;
             orb_sd_busy_max_ms = 0;
-            File s = SD.open("/sdinfo_stress.bin", FILE_WRITE);
+            File s = chunk ? SD.open("/sdinfo_stress.bin", FILE_WRITE) : File();
             if (!s) out("stress: open FAIL errno %d (%s)\n", errno, strerror(errno));
             else {
                 const uint32_t t0 = millis();
@@ -4171,10 +4188,10 @@ void setup() {
                 int done = 0;
                 for (; done < stressKb / 4; ++done) {
                     const uint32_t c0 = millis();
-                    const size_t wr = s.write(chunk, sizeof(chunk));
+                    const size_t wr = s.write(chunk, CHUNK);
                     const uint32_t dt = millis() - c0;
                     if (dt > slowest) slowest = dt;
-                    if (wr != sizeof(chunk)) {
+                    if (wr != CHUNK) {
                         out("stress: chunk %d wrote %u/4096 after %u ms\n", done, (unsigned)wr, (unsigned)dt);
                         break;
                     }
