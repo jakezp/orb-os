@@ -1710,6 +1710,38 @@ int main(int argc, char **argv) {
             printf("[selftest] Pet: %s\n", (onPet && hatched && turned && fed && floored) ? "PASS" : "FAIL");
         }
 
+        // ---- the Pet wears the theme, and gives it back ---------------------------------
+        //
+        // THEME_CAPS 58. Whatever the card's theme declares for the Pet is what comes up on
+        // entry (a plate, a glass, the ember sheet for an ember creature), nothing it does not
+        // declare does, and every layer is let go of on the way out. On a card with no theme
+        // all of them are absent and the creature is the compiled art, which is the stock
+        // screen this has to leave alone.
+        {
+            const bool themed = theme_select::activeSlug()[0] != 0;
+            const bool wantPlate = themed && theme_style::hasAsset("pet_plate.png");
+            const bool wantGlass = themed && theme_style::hasAsset("pet_overlay.png");
+            const bool wantSheet = themed && theme_style::hasAsset("pet_ember.png");
+            pet::State st = pet_store::state();
+            st.ending = pet::END_NONE; st.line = st.eggLine = 0; st.stage = 1; st.rare = false;
+            st.sleeping = false; st.fullness = st.joy = st.energy = st.hygiene = 80;
+            pet_store::replaceForTest(st);
+            app_shell::selectApp(app_shell::APP_PET); pump();
+            char on[160], off[160];
+            petview::themeReport(on, sizeof(on));
+            app_shell::selectApp(app_shell::APP_CLOCK); pump();
+            petview::themeReport(off, sizeof(off));
+            char want[96];
+            snprintf(want, sizeof(want), "plate=%d glass=%d", wantPlate, wantGlass);
+            const bool layers = strncmp(on, want, strlen(want)) == 0;
+            const bool sprite = strstr(on, wantSheet ? "creature=theme" : "creature=compiled") != nullptr;
+            const bool freed  = strncmp(off, "plate=0 glass=0 textCanvas=0", 28) == 0;
+            printf("[selftest] Pet theme: on enter \"%s\" (expect %s, %s sheet)\n", on, want,
+                   wantSheet ? "the theme's" : "no");
+            printf("[selftest] Pet theme: after leaving \"%s\" (expect every layer 0)\n", off);
+            printf("[selftest] Pet theme: %s\n", (layers && sprite && freed) ? "PASS" : "FAIL");
+        }
+
         // ---- the clock reads the time honestly ---------------------------------------
         //
         // 2026-09-23. Lerxtwood and Drewzy saw the hands snap to twelve for a frame, at
@@ -2770,6 +2802,32 @@ int main(int argc, char **argv) {
                     snap(N[st]);
                     app_shell::selectApp(app_shell::APP_SETTINGS);
                     pump(100);
+                }
+                // The Pet (THEME_CAPS 58): its lines are fitted to the glass the same way, and
+                // the longest of them are a goodbye and a growing-up, so those are captured
+                // with an egg and an ordinary day.
+                {
+                    struct PetPage { const char *name; int stage; pet::End ending; };
+                    static const PetPage PAGES[] = {
+                        { "pet-egg", -1, pet::END_NONE }, { "pet-day", 2, pet::END_NONE },
+                        { "pet-goodbye", 2, pet::END_FAREWELL }, { "pet-runaway", 1, pet::END_RUNAWAY },
+                    };
+                    for (const PetPage &pg : PAGES) {
+                        app_shell::selectApp(app_shell::APP_CLOCK);
+                        pump(60);
+                        pet::State st = pet_store::state();
+                        st.line = st.eggLine = 0; st.stage = (int8_t)pg.stage; st.eggWarms = 1;
+                        st.rare = false; st.sleeping = false; st.poops = 1; st.ending = pg.ending;
+                        st.fullness = 70; st.joy = 60; st.energy = 45; st.hygiene = 20;
+                        st.ageMinutes = pg.stage < 0 ? 0 : 40 * 60;
+                        pet_store::replaceForTest(st);
+                        app_shell::selectApp(app_shell::APP_PET);
+                        pump(400);
+                        snap(pg.name);
+                    }
+                    app_shell::selectApp(app_shell::APP_CLOCK);
+                    pump(60);
+                    pet_store::newEgg();
                 }
                 run = false;
             }
