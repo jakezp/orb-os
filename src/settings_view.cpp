@@ -1918,6 +1918,7 @@ void settingsview::onTurn(int delta) {
 // the switcher). Reset to the top menu; the shell has already captured the knob.
 namespace {
     void settings_art_acquire() {
+        settings_sprite_hold(SETTINGS_SPRITE_SETTINGS);   // shared with the Assistant; see settings_sprite.h
         if (!s_plateImg) {
             if (const lv_img_dsc_t *plate = settings_custom_plate()) {
                 s_plateImg = lv_img_create(s_screen);
@@ -1939,7 +1940,7 @@ namespace {
     void settings_art_release() {
         if (s_plateImg) { lv_obj_del(s_plateImg); s_plateImg = nullptr; }
         if (s_ovImg)    { lv_obj_del(s_ovImg);    s_ovImg    = nullptr; }
-        settings_sprite_release();   // hand the decoded PSRAM back too
+        settings_sprite_drop(SETTINGS_SPRITE_SETTINGS);   // hand the decoded PSRAM back, unless the Assistant still shows it
     }
 }
 

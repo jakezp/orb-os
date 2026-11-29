@@ -167,3 +167,11 @@ void settings_sprite_release() {
     if (s_overlayBuf) { if (!theme_art::owns(s_overlayBuf)) heap_caps_free(s_overlayBuf); s_overlayBuf = nullptr; }
     s_plateTried = s_overlayTried = false;
 }
+
+namespace { unsigned s_holders = 0; }
+void settings_sprite_hold(unsigned holder) { s_holders |= holder; }
+void settings_sprite_drop(unsigned holder) {
+    const bool held = (s_holders & holder) != 0;
+    s_holders &= ~holder;
+    if (held && s_holders == 0) settings_sprite_release();
+}
