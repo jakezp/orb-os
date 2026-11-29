@@ -126,8 +126,190 @@ through `input_router`: enter, three pushes hatch, a turn changes the action, a 
 and ten hours away stop at the floor. `--petshot <prefix>` captures the egg, all nine forms,
 a rare colouring, asleep with a mess, and a sad pet.
 
+## Theming the Pet
+
+THEME_CAPS 58. Everything below is optional and falls back on its own: a theme that ships none
+of it gets the stock screen, pixel for pixel (black, stock Montserrat, the compiled creatures).
+Every file goes in the theme folder, `/themes/<slug>/`, and every picture must be named in
+theme.json's `"assets"` list or the firmware will not open it (`theme_style::hasAsset`).
+The JSON file is read whether it is listed or not, like every other `*_style.json`.
+
+### Files
+
+| File | Size | Format | What it is |
+|---|---|---|---|
+| `pet_style.json` | under 8 KB | JSON | colours, layout, text, margins: keys below |
+| `pet_plate.png` | 466x466 | opaque (alpha ignored) | the background, drawn centred behind everything |
+| `pet_overlay.png` | 466x466 | RGBA | the glass, drawn centred over everything |
+| `pet_ember.png` | cols x rows cells | RGBA sprite sheet | the ember line: Sparkit, Embertail, Cindermane |
+| `pet_moss.png` | cols x rows cells | RGBA sprite sheet | the moss line: Sproutle, Fernback, Grovehorn |
+| `pet_tide.png` | cols x rows cells | RGBA sprite sheet | the tide line: Bubbit, Splashfin, Tidecrest |
+| `pet_egg.png` | cols x rows cells | RGBA sprite sheet | the egg |
+| `pet_poop.png` | up to 64x64 | RGBA | one mess (up to three are drawn) |
+| `pet_heart.png` | up to 64x64 | RGBA | the heart over a happy creature |
+| `font_pet_title.bin` | | lv_font_conv binary | the name |
+| `font_pet_sub.bin` | | lv_font_conv binary | the line under it |
+| `font_pet_labels.bin` | | lv_font_conv binary | the four need labels |
+| `font_pet_action.bin` | | lv_font_conv binary | the chosen action |
+| `font_pet_pos.bin` | | lv_font_conv binary | "3 / 9" |
+| `font_pet_status.bin` | | lv_font_conv binary | the status line |
+
+Plates are decoded off the card on entry (about 430 ms and 424 KB of PSRAM for the plate,
+636 KB for the glass) and given back on exit; they are not in the flash bake list. Fonts are
+baked into flash at install like every other theme font, and are only read from there: the
+desktop and browser simulators have no bake, so they draw the ladder size instead.
+
+### The stage and the sprites
+
+The creature lives on the stage, a 300x170 px window centred across the dial with its top at
+`stageY` (default 88). With a plate, the stage shows the plate's own pixels behind the
+creature, so it is a window onto the picture, not a box in front of it. Without one it is
+filled with `bg`.
+
+All sprite sheets share one cell size, `spriteCell` px square (default 16, 8 to 144). A cell
+is drawn whole-pixel (nearest neighbour) at `spriteScale`, or when that is 0 at the largest
+whole scale that keeps it within 144 px, the size the compiled art draws at: 16 draws at 9x,
+24 at 6x, 32 and 36 at 4x, 48 at 3x, 72 at 2x, 144 at 1x. Pixel art should be drawn at the
+cell size, not pre-scaled. Alpha is blended; fully transparent pixels are skipped.
+
+**Anchor.** The bottom edge of the cell stands on the floor, `floorY` px above the stage's
+bottom edge (default 4); the cell is centred across the stage. So draw each creature with its
+feet on the bottom row of its cell and centred left to right. While it is happy it wanders
+up to 60 px either side and is mirrored when it walks left, so draw it facing right. It bobs
+3 px. Asleep, it is drawn at 40% brightness (do not darken the art yourself).
+
+**A line's sheet, `pet_ember.png` / `pet_moss.png` / `pet_tide.png`.** Columns left to right,
+rows top to bottom, cells `spriteCell` square, no gaps:
+
+| | col 0 | col 1 | col 2 | col 3 |
+|---|---|---|---|---|
+| row 0 | first form | eyes shut | mouth open | sad |
+| row 1 | second form | eyes shut | mouth open | sad |
+| row 2 | third form | eyes shut | mouth open | sad |
+| rows 3-5 | the same three, in the rare colouring (optional) | | | |
+
+- Column 0 is required. Column 1 is used for a blink (about every 3.4 s) and while asleep,
+  column 2 every other frame while eating, column 3 while it is sad. A sheet narrower than a
+  column draws column 0 instead, so a one-column sheet (3 cells tall) is valid and simply
+  never blinks.
+- Rows 3-5 are used for a rare pet when the sheet is at least 6 rows tall; otherwise a rare
+  pet wears the ordinary rows (the "rare colours" words still say so).
+- Growing up flickers between the old row and the new one.
+- Size: 4 columns x 6 rows at a 48 px cell is 192x288; at 144 px it is 576x864. A sheet may
+  decode to at most 1600 KB (width x height x 3), or it is refused and the compiled art draws.
+  Only the sheet of the line on the stage is held.
+
+**The egg, `pet_egg.png`.** Columns are how many times it has been warmed (0, 1, 2, 3 or more:
+draw the cracks into the art), rows are the line inside it (0 ember, 1 moss, 2 tide; the
+compiled egg's spots hint at it). A one-row sheet serves every line; a sheet with fewer
+columns uses its last column for anything beyond. Same anchor as the creature, no bob; it
+wobbles 3 px once warmed.
+
+**Props, `pet_poop.png` and `pet_heart.png`.** One picture each, at most 64x64, scaled up
+whole-pixel by 32 / its longer side (at least 1x), so an 8x8 drawing lands at 32 px like the
+compiled one. Messes sit on the floor (their bottom 2 px below the floor line) at 4 px from the
+stage's left edge, 4 px from its right edge, and the third just right of the first. The heart
+is centred 8 px in from the creature's right edge and 8 px below its top, and hops 4 px.
+
+Each of these falls back separately: a theme may ship only `pet_tide.png` and the other two
+lines, the egg and the props keep the compiled art.
+
+### Text
+
+Six slots, each with every control a line of text has elsewhere on the device. In
+`pet_style.json` they sit under `"text"`: `title`, `sub`, `labels`, `action`, `pos`, `status`.
+
+| Key | Type | Default | Clamp | Meaning |
+|---|---|---|---|---|
+| `show` | bool | true | | draw it at all |
+| `x` | int | 233 | 0..466 | where it is anchored, screen px, read with `align` |
+| `y` | int | per slot | 0..466 | the TOP of the line, screen px |
+| `align` | int | 1 (labels 2) | 0..2 | 0 starts at x, 1 centred on x, 2 ends at x |
+| `size` | int | per slot | the ladder | 12 14 16 18 20 22 24 26 28 32 36 40 44 48; anything else keeps the default. Ignored when the slot's font ships |
+| `color` | hex int | per slot | | ink |
+| `opa` | int | 255 | 0..255 | |
+| `glow`, `glowColor` | int, hex int | 0, the ink | 0..20 | px of halo |
+| `fmt` | string | per slot | 47 chars, ASCII | the words, with tokens |
+| `bg`, `bgOpa`, `radius` | hex int, int, int | 0, 0, 4 | bgOpa 0..255, radius 0..40 | a pill behind the line (8 px across, 2 down) |
+| `curved`, `curveR`, `arcDeg` | bool, int, number | false, 180, 0 | curveR 40..233 | lay the line on an arc of curveR px about the centre, centred on the clock angle arcDeg (0 = twelve). x/y/align are not read, and a curve drops the pill |
+| `upper` | bool | false | | ALL CAPS |
+
+Stock defaults, which are what the screen drew before it was themeable:
+
+| Slot | y | size | colour | fmt | lines |
+|---|---|---|---|---|---|
+| `title` | 34 | 24 | 0xEDEFF2 | `{name}` | 1 |
+| `sub` | 66 | 14 | 0x8A939D | `{sub}` | up to 2, box 320 |
+| `labels` | (beside each bar) | 14 | 0x8A939D | `{need}` | 1, align 2 |
+| `action` | 338 | 26 | 0xEDEFF2 | `{action}` | 1 |
+| `pos` | 372 | 12 | 0x4A525B | `{pos}` | 1 |
+| `status` | 392 | 16 | 0x8A939D | `{status}` | up to 3, box 280 |
+
+The labels slot's x and y are not read: each label ends 8 px before its own bar (align 2),
+or is centred / started on the same 58 px box with align 1 / 0, at the bar's row.
+
+Tokens: `{name}` (the creature's name, or "Egg"), `{level}`, `{gen}` (generation),
+`{streak}` (days in a row), `{sub}` (the whole stock line: "Lv 12  -  rare colours  -  4-day
+streak", or "Generation 2" for an egg), `{action}` (the choice with its `<   >` when there is
+more than one), `{act}` (the choice alone), `{pos}` ("3 / 9", empty when there is one),
+`{status}` (the status line, including the transient messages), `{need}` (in `labels`: that
+bar's entry in `needNames`). An unknown token draws nothing. Words from the file are folded
+to ASCII (a curly quote becomes `?`), because the faces carry nothing else.
+
+**Inside the glass.** Whenever the theme says anything about the Pet (a `pet_style.json`, a
+plate, a glass or a face), every line is fitted to the room the round glass leaves at its own
+height (`glass_text.h`: radius 176 when a plate or glass is up, 207 otherwise), narrowed by
+any margins. A line that does not fit wraps if its slot allows lines, otherwise steps down
+the ladder (stock face only, up to two rungs), and is cut at a word with "..." last. A line
+above the stage stops at the stage. A curved line is held to 140 degrees of its circle.
+
+That means the stock places do NOT all fit a themed glass: the title at 34 and the status at
+392 sit in the bezel of a 176 px glass and come out as "...". A theme with a plate or glass
+should state `y` for those (for example title 76, status curved at 170, as the test theme
+does). The stock screen is left exactly as it was, unfitted.
+
+A line with a glow or a curve is drawn on a full-dial text canvas through `curved_text` (636 KB
+of PSRAM while the Pet is up, only if some line asks); everything else is an LVGL label.
+
+### Everything else in `pet_style.json`
+
+| Key | Type | Default | Clamp | Meaning |
+|---|---|---|---|---|
+| `bg` | hex int | 0x000000 | | the screen, and the stage when there is no plate |
+| `stageY` | int | 88 | 0..296 | top of the 300x170 stage |
+| `floorY` | int | 4 | 0..60 | feet, px above the stage's bottom |
+| `spriteCell` | int | 16 | 8..144 | cell size of every sheet |
+| `spriteScale` | int | 0 | 0..18 | 0 = auto (fits 144 px) |
+| `barsShow` | bool | true | | the four need bars and their labels |
+| `barsY` | int | 270 | 0..440 | the first row: bars' top at barsY+2, labels' top at barsY-2 |
+| `barRowGap` | int | 30 | 10..80 | first row to second |
+| `barColGap` | int | 160 | 0..300 | between the two columns' centres; each bar starts 7 px right of its column's centre |
+| `barW`, `barH`, `barRadius` | int | 80, 10, 5 | 20..160, 2..30, 0..15 | |
+| `barTrack` | hex int | 0x2A2E34 | | the empty part |
+| `barHigh`, `barMid`, `barLow` | hex int | 0x58B868, 0xE8A23C, 0xE8503A | | a need at 50+, 25-49, under 25 |
+| `needNames` | 4 strings | Food, Joy, Energy, Clean | 15 chars | the label words, in bar order (top left, top right, bottom left, bottom right) |
+| `dotShow`, `dotY` | bool, int | true, 324 | dotY 0..452 | the berry's colour dot above the action (its colours are the game's and are not themeable: the words say "the red berry") |
+| `marginLeft`, `marginRight`, `marginTop`, `marginBottom` | int | 0 | 0..200 | px in from each edge. 0 works it out from the glass; a stated left/right margin also replaces the sub (320) and status (280) boxes. Top raises nothing above it, bottom stops wrapping |
+
+### Layer order, back to front
+
+`bg`, `pet_plate.png`, the stage (backdrop, creature, props), the bars, the berry dot, the
+labels, the text canvas, `pet_overlay.png`. Fixed: the plate is always at the back and the
+glass always on top.
+
+### Checking it
+
+`--petshot <prefix>` (every form), `--pagesshot <prefix>` (egg, a day, a goodbye, a runaway,
+fitted to the glass) and `--themeshot <prefix>` (the Pet beside every other app) all render the
+active theme. `SIM_SELFTEST=1` checks that the layers the theme declares come up on entry and
+are all given back on exit. `python3 tools/make_pet_test_theme.py` writes a small test theme
+(tinted plate, glass, an ember sheet, a pet_style.json using a glow, a pill and a curve) into
+the gitignored `sim/sdcard/themes/pet-test`.
+
 ## Not done yet
 
-The Studio half of `docs/adding-a-screen.md`. The Pet draws on plain black with stock fonts,
-like the Assistant. It has no `pet_plate.png`, glass, theme fonts, `THEME_CAPS` entry or
-`SCREEN_KEYS` row, and themes cannot rename or hide it.
+The Studio half of `docs/adding-a-screen.md`. The firmware reads everything above; Orb Studio
+does not yet offer a Pet design surface, a `SCREEN_KEYS` row, a `CAPS_FEATURES` row for level
+58, or the bake of `pet_style.json` and the sprite sheets, and themes still cannot rename or
+hide the Pet. Studio's defaults for the surface must be the stock column of the tables above,
+exactly.
