@@ -37,10 +37,21 @@ bool ensure_decoder() {
 // during it, and every caller is on the UI thread.
 uint8_t *s_buf = nullptr;
 int      s_w = 0;
+bool     s_alpha = false;
 
 int line_cb(PNGDRAW *draw) {
     const uint8_t *src = draw->pPixels;
     const bool rgba = (draw->iPixelType == PNG_PIXEL_TRUECOLOR_ALPHA && draw->iBpp == 8);
+    if (s_alpha) {   // RGB565 little-endian then alpha, the layout theme_art bakes
+        uint8_t *d = s_buf + (size_t)draw->y * s_w * 3;
+        for (int x = 0; x < draw->iWidth; ++x, d += 3) {
+            if (rgba) {
+                const uint16_t v = (uint16_t)(((src[0] & 0xF8) << 8) | ((src[1] & 0xFC) << 3) | (src[2] >> 3));
+                d[0] = v & 0xFF; d[1] = v >> 8; d[2] = src[3]; src += 4;
+            } else { d[0] = d[1] = d[2] = 0; }
+        }
+        return 1;
+    }
     uint16_t *dst = (uint16_t *)s_buf + (size_t)draw->y * s_w;
     for (int x = 0; x < draw->iWidth; ++x) {
         if (rgba) { dst[x] = (uint16_t)(((src[0] & 0xF8) << 8) | ((src[1] & 0xFC) << 3) | (src[2] >> 3)); src += 4; }
@@ -51,28 +62,43 @@ int line_cb(PNGDRAW *draw) {
 
 constexpr size_t SD_ASSET_MAX_BYTES = 2 * 1024 * 1024;
 
-bool decode(const uint8_t *png, uint32_t len, uint8_t *&out, int &w, int &h, const char *tag) {
+bool decode(const uint8_t *png, uint32_t len, bool alpha, size_t maxBytes,
+            uint8_t *&out, int &w, int &h, const char *tag) {
     if (!ensure_decoder()) { Serial.printf("[%s] decoder alloc failed\n", tag); return false; }
     if (s_png->openRAM((uint8_t *)png, len, line_cb) != PNG_SUCCESS) { Serial.printf("[%s] open failed\n", tag); return false; }
     w = s_png->getWidth(); h = s_png->getHeight();
-    const size_t bytes = (size_t)w * h * 2;
+    const size_t bytes = (size_t)w * h * (alpha ? 3 : 2);
+    if (maxBytes && bytes > maxBytes) {
+        Serial.printf("[%s] %dx%d would take %u KB, over its %u KB limit; not drawn\n", tag, w, h,
+                      (unsigned)(bytes / 1024), (unsigned)(maxBytes / 1024));
+        s_png->close();
+        return false;
+    }
+    s_alpha = alpha;
     out = (uint8_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!out) { Serial.printf("[%s] buffer alloc failed\n", tag); s_png->close(); return false; }
     s_buf = out; s_w = w;
     const int r = s_png->decode(nullptr, 0);
     s_png->close();
-    if (r != PNG_SUCCESS) { Serial.printf("[%s] decode failed\n", tag); return false; }
+    if (r != PNG_SUCCESS) {
+        // Give the buffer back and clear the caller's pointer: left set, get() would hand
+        // LVGL a half-written picture as if it had decoded.
+        Serial.printf("[%s] decode failed\n", tag);
+        heap_caps_free(out); out = nullptr;
+        return false;
+    }
     Serial.printf("[%s] decoded %dx%d (%u KB)\n", tag, w, h, (unsigned)(bytes / 1024));
     return true;
 }
 
 // Flash first, then the card, then nothing. hasAsset() is what stops a file left behind by
 // an older push of the same theme being drawn after the design dropped it.
-bool load_asset(const char *assetName, uint8_t *&out, int &w, int &h, const char *tag) {
+bool load_asset(const char *assetName, bool alpha, size_t maxBytes, uint8_t *&out, int &w, int &h,
+                const char *tag) {
     const uint8_t *p = nullptr;
     theme_art::Format fmt = theme_art::FMT_RGB565;
     if (theme_art::lookup(theme_select::activeSlug(), assetName, p, w, h, fmt)) {
-        if (fmt == theme_art::FMT_RGB565) {
+        if (fmt == (alpha ? theme_art::FMT_RGB565_ALPHA : theme_art::FMT_RGB565)) {
             out = (uint8_t *)p;
             Serial.printf("[%s] flash-resident %dx%d (0 ms, 0 KB PSRAM)\n", tag, w, h);
             return true;
@@ -93,6 +119,15 @@ bool load_asset(const char *assetName, uint8_t *&out, int &w, int &h, const char
         // normal case, and it names both halves of the disagreement.
 #ifdef ARDUINO
         if (SD.exists(path))
+#else
+        // The simulator's card is a folder. Without this it said "ON THE CARD" for every
+        // optional file a screen asks about, which is the one thing the line must not get wrong.
+        char simPath[96];
+        snprintf(simPath, sizeof(simPath), "sim/sdcard%s", path);
+        FILE *probe = fopen(simPath, "rb");
+        const bool onCard = probe != nullptr;
+        if (probe) fclose(probe);
+        if (onCard)
 #endif
             Serial.printf("[%s] %s is ON THE CARD but not in this theme's asset list, so it is "
                           "being ignored. Re-install the theme from Orb Studio.\n", tag, assetName);
@@ -101,7 +136,7 @@ bool load_asset(const char *assetName, uint8_t *&out, int &w, int &h, const char
     size_t sdLen = 0;
     uint8_t *sdBuf = theme_sd::read_whole(path, sdLen, SD_ASSET_MAX_BYTES);
     if (!sdBuf) return false;
-    const bool ok = decode(sdBuf, (uint32_t)sdLen, out, w, h, tag);
+    const bool ok = decode(sdBuf, (uint32_t)sdLen, alpha, maxBytes, out, w, h, tag);
     theme_sd::free(sdBuf);
     if (ok) Serial.printf("[%s] source SD %s\n", tag, path);
     return ok;
@@ -113,12 +148,12 @@ const lv_img_dsc_t *plate_sprite::get(Plate &p) {
     if (!p.tried) {
         p.tried = true;
         int w = 0, h = 0;
-        if (load_asset(p.asset, p.buf, w, h, p.tag)) {
+        if (load_asset(p.asset, p.alpha, p.maxBytes, p.buf, w, h, p.tag)) {
             p.dsc.header.always_zero = 0;
             p.dsc.header.w  = w;
             p.dsc.header.h  = h;
-            p.dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
-            p.dsc.data_size = (uint32_t)w * h * 2;
+            p.dsc.header.cf = p.alpha ? LV_IMG_CF_TRUE_COLOR_ALPHA : LV_IMG_CF_TRUE_COLOR;
+            p.dsc.data_size = (uint32_t)w * h * (p.alpha ? 3 : 2);
             p.dsc.data      = p.buf;
         }
     }
