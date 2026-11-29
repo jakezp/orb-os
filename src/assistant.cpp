@@ -203,6 +203,7 @@ void run_question() {
     float floor = 0;
     bool spoke = false; uint32_t speechMs = 0, quietMs = 0, elapsed = 0;
     int got = 0;
+    int firstLoud = -1;                           // where the speech that counted began
     while (got + FRAME <= cap && !s_stop && s_open) {
         const int n = audio_mic_read(pcm + got, FRAME, 200);
         if (n <= 0) continue;
@@ -219,7 +220,10 @@ void run_question() {
         s_level = (int)fminf(100.0f, rms / 30.0f);
         bump();
         if (!spoke) {
-            if (rms > startBar) { speechMs += 30; if (speechMs >= MIN_SPEECH_MS) spoke = true; }
+            if (rms > startBar) {
+                if (speechMs == 0) firstLoud = got - n;
+                speechMs += 30; if (speechMs >= MIN_SPEECH_MS) spoke = true;
+            }
         } else if (rms > holdBar) {
             speechMs += 30; quietMs = 0;
         } else {
@@ -231,6 +235,14 @@ void run_question() {
     // When the speaking stopped: the pause that ended it is not part of the answer's wait, but
     // the person heard it as one, so the timing log counts from here.
     const uint32_t pauseMs = (spoke && quietMs >= END_PAUSE_MS) ? quietMs : 0;
+    // Send the question, not the room. The 1.2 s of quiet that ended it and the wait before it
+    // began are a third of the recording, and every byte has to cross WiFi before Dave can start
+    // listening. Keep 400 ms before the first loud frame and 300 ms after the last.
+    if (spoke) {
+        if (quietMs > 300) { const int cut = (int)((quietMs - 300) * SR / 1000); if (cut < got) got -= cut; }
+        const int lead = firstLoud - SR * 4 / 10;
+        if (lead > 0 && lead < got) { memmove(pcm, pcm + lead, (size_t)(got - lead) * 2); got -= lead; }
+    }
     const uint32_t speechEnd = millis() - pauseMs;
     if (!s_wakeOn) audio_mic_enable(false);
     s_level = 0;

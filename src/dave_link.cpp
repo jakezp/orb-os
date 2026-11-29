@@ -228,12 +228,21 @@ Reply http(const char *method, const char *target, const char *extraHeaders,
     // the first real upload at 44 s. Here both mean "wait a moment", up to 8 s of no progress.
     const int fd = c.fd();
     uint32_t progress = millis();
+    uint32_t nAgain = 0, nNoMem = 0, nSends = 0;
     for (size_t off = 0; off < len; ) {
         const size_t want = (len - off) > 1460 ? 1460 : (len - off);
         const int n = send(fd, body + off, want, MSG_DONTWAIT);
-        if (n > 0) { off += (size_t)n; progress = millis(); continue; }
+        if (n > 0) { off += (size_t)n; progress = millis(); ++nSends; continue; }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOMEM) && millis() - progress < 8000) {
-            vTaskDelay(pdMS_TO_TICKS(errno == ENOMEM ? 20 : 3));
+            // A full send buffer frees as ACKs come back: wait on the socket for that, not on a
+            // fixed sleep, which held a 130 KB upload to ~160 KB/s (and to a few seconds when
+            // ENOMEM's 20 ms sleeps kicked in). ENOMEM is the WiFi driver's own buffers, which
+            // drain within a frame or two.
+            if (errno == ENOMEM) { ++nNoMem; vTaskDelay(pdMS_TO_TICKS(4)); continue; }
+            ++nAgain;
+            fd_set w; FD_ZERO(&w); FD_SET(fd, &w);
+            timeval tv = { 0, 100000 };
+            select(fd + 1, nullptr, &w, nullptr, &tv);
             continue;
         }
         Serial.printf("[dave] send stopped at %u/%u bytes (errno %d, internal free %u)\n", (unsigned)off,
@@ -242,6 +251,10 @@ Reply http(const char *method, const char *target, const char *extraHeaders,
         return r;
     }
     s_timing.upload = millis() - mark; mark = millis();
+    if (len > 16384)
+        Serial.printf("[dave] sent %u B in %lu ms: %lu sends, %lu EAGAIN, %lu ENOMEM\n", (unsigned)len,
+                      (unsigned long)s_timing.upload, (unsigned long)nSends, (unsigned long)nAgain,
+                      (unsigned long)nNoMem);
     const uint32_t until = millis() + timeoutMs;
     String line;
     long contentLength = -1;
