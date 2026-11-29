@@ -23,7 +23,7 @@ constexpr int      SR            = 16000;
 constexpr int      MAX_REC_S     = 15;
 constexpr int      FRAME         = 480;                 // 30 ms
 constexpr uint32_t NO_SPEECH_MS  = 6000;                // give up if nothing is said
-constexpr uint32_t END_PAUSE_MS  = 900;                 // a pause this long ends the question
+constexpr uint32_t END_PAUSE_MS  = 1200;                // a pause this long ends the question
 constexpr int      MIN_SPEECH_MS = 210;
 
 struct Texts { char q[300]; char a[1200]; char status[96]; };
@@ -53,6 +53,9 @@ Texts         *s_t = nullptr;            // PSRAM
 TaskHandle_t   s_task = nullptr;
 enum class Cmd : uint8_t { None, Listen, Ping };
 volatile Cmd   s_cmd = Cmd::None;
+volatile int   s_returnTo = -1;         // the app the wake word interrupted; back there once it rests
+volatile uint32_t s_restAt = 0;         // when the conversation went quiet (0 = not resting)
+constexpr uint32_t RETURN_AFTER_MS = 4000;
 volatile bool  s_listenNext = false;    // a question asked while a ping was running: run it after
 
 // Providers Dave offers, as it names them, and what the screen calls them.
@@ -174,9 +177,15 @@ void run_question() {
     set_text(s_t->a, sizeof(s_t->a), "");
     s_stop = false;
 
-    // Voice activity: an adaptive floor from the quiet frames, speech well above it.
+    // Voice activity. The room level is the QUIETEST 30 ms frame of the last 1.5 s: the gaps
+    // between words fall back near it even mid-sentence, so speech cannot drag it up. (An
+    // average did: on 2026-11-29 it climbed from the room's 9 to 78-113 during a question, the
+    // quieter words fell under the bar, and a 0.9 s dip cut the question off.) Speech must
+    // clear 3x the room to start and only 2x to carry on, and 1.2 s of quiet ends it.
     s_maxRms = 0;
-    float floor = 0; int frames = 0;
+    constexpr int WIN = 50;                       // 1.5 s of frames
+    float recent[WIN]; int filled = 0, at = 0;
+    float floor = 0;
     bool spoke = false; uint32_t speechMs = 0, quietMs = 0, elapsed = 0;
     int got = 0;
     while (got + FRAME <= cap && !s_stop && s_open) {
@@ -187,16 +196,21 @@ void run_question() {
         const float rms = sqrtf((float)(sum / n));
         if (rms > s_maxRms) s_maxRms = rms;
         got += n; elapsed += 30;
-        if (frames < 8) { floor = frames ? (floor * frames + rms) / (frames + 1) : rms; ++frames; }
-        else if (!spoke || rms < floor * 2) floor = floor * 0.97f + rms * 0.03f;
-        // Tuned 2026-11-28 on the Orb at 30 dB: a quiet room floors at 20-60 RMS, a person at
-        // 30 cm reaches 1000+, a laptop speaker across the desk only 300-850. 3.5x the floor
-        // (never under 150) catches the quiet one without the room tripping it.
-        const float threshold = fmaxf(floor * 3.5f, 150.0f);
+        recent[at] = rms; at = (at + 1) % WIN; if (filled < WIN) ++filled;
+        floor = recent[0];
+        for (int i = 1; i < filled; ++i) if (recent[i] < floor) floor = recent[i];
+        const float startBar = fmaxf(floor * 3.0f, 120.0f);
+        const float holdBar  = fmaxf(floor * 2.0f, 80.0f);
         s_level = (int)fminf(100.0f, rms / 30.0f);
         bump();
-        if (rms > threshold) { speechMs += 30; quietMs = 0; if (speechMs >= MIN_SPEECH_MS) spoke = true; }
-        else if (spoke) { quietMs += 30; if (quietMs >= END_PAUSE_MS) break; }
+        if (!spoke) {
+            if (rms > startBar) { speechMs += 30; if (speechMs >= MIN_SPEECH_MS) spoke = true; }
+        } else if (rms > holdBar) {
+            speechMs += 30; quietMs = 0;
+        } else {
+            quietMs += 30;
+            if (quietMs >= END_PAUSE_MS) break;
+        }
         if (!spoke && elapsed >= (s_followUp ? FOLLOW_UP_MS : NO_SPEECH_MS)) break;
     }
     if (!s_wakeOn) audio_mic_enable(false);
@@ -307,6 +321,7 @@ void assist_job() {
         run_question();
         while (s_followUp && s_open && s_stage == Stage::Answered) run_question();
         s_followUp = false;
+        s_restAt = millis();
     }
     s_cmd = Cmd::None;
 }
@@ -387,10 +402,22 @@ void assistant::begin() {
 
 void assistant::tick() {
     if (s_saveVol) { s_saveVol = false; save_voice_volume(); }
+    // Opened by the wake word and now resting: go back to whatever was on screen before.
+    if (s_returnTo >= 0 && s_restAt && s_cmd == Cmd::None &&
+        (s_stage == Stage::Answered || s_stage == Stage::Error || s_stage == Stage::Idle) &&
+        millis() - s_restAt > RETURN_AFTER_MS) {
+        const int back = s_returnTo;
+        s_returnTo = -1; s_restAt = 0;
+        if (app_shell::index() == app_shell::APP_ASSISTANT) app_shell::selectApp(back);
+    }
     if (!s_woke) return;
     s_woke = false;
     // From any screen: the Assistant comes up and starts listening, as if pushed.
-    if (app_shell::index() != app_shell::APP_ASSISTANT) app_shell::selectApp(app_shell::APP_ASSISTANT);
+    if (app_shell::index() != app_shell::APP_ASSISTANT) {
+        s_returnTo = app_shell::index();
+        app_shell::selectApp(app_shell::APP_ASSISTANT);
+    }
+    s_restAt = 0;
     if (!dave_link::paired() || s_stage == Stage::Unpaired) return;      // the screen says to pair
     if (s_stage == Stage::Idle || s_stage == Stage::Answered || s_stage == Stage::Error) {
         audio_play(AUDIO_WIND);       // a short tick: "I'm listening"
@@ -463,12 +490,15 @@ void assistant::open() {
 }
 
 void assistant::close() {
+    s_restAt = 0;
+    s_returnTo = -1;      // left by hand (or by the return itself): nothing to go back to
     s_open = false;
     s_stop = true;
 }
 
 void assistant::press() {
     if (!s_t) return;
+    s_returnTo = -1;      // a person is using it: stay
     switch (s_stage) {
     case Stage::Unpaired:
         if (dave_link::startPairing("Orb")) { set_stage(Stage::Pairing); status("Looking for Dave..."); }
@@ -485,6 +515,7 @@ void assistant::press() {
 }
 
 void assistant::turn(int dir) {
+    s_returnTo = -1;
     // While it talks, the knob is a volume knob, like a radio's.
     if (s_stage == Stage::Speaking) {
         const int v = s_voiceVol + (dir > 0 ? 5 : -5);
