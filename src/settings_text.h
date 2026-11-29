@@ -30,7 +30,8 @@ void begin_frame();
 // selected row and the rest carry their own, and this renderer draws both. Passing them in
 // also means the one place that knows which row is which is the one place that decides.
 // maxW, when above zero, is the widest the row may draw: a string that would run past it is
-// cut short and ends in "..." (three full stops, since the themed faces are converted
+// first drawn smaller (to 78% of the baked size at most), and only if it still does not fit
+// is it cut short to end in "..." (three full stops, since the themed faces are converted
 // without U+2026). Centred on x either way.
 void draw_item(const char *str, float x, float y, lv_color_t color, lv_opa_t opa,
                int glow, lv_color_t glowCol, const lv_font_t *font, float maxW = 0.0f);

@@ -15,6 +15,7 @@
 #include "splash_lines.h" // the three standing lines and the glass over them
 #include "diag_log.h"
 #include "custom_settings.h"    // CUSTOM_HAS_SETTINGS (compile-time show/hide gate) + compiled fallback defaults — see theme_style.h
+#include "glass_text.h"         // how wide a line may be at its height on the round glass
 #include "settings_sprite.h"    // settings_custom_plate()/settings_custom_overlay() — the editor's baked background / CRT+glass
 #include "settings_text.h"      // settings_text::draw_item() — the wheel's glow-capable text, shared by every list
 #include "theme_style.h"
@@ -573,6 +574,32 @@ namespace {
     lv_color_t C_HL    = lv_color_hex(0x232A36);            // selected-row pill fill
     lv_color_t C_TRACK = lv_color_hex(0x2A2E33);            // slider track
 
+    // Where text may go on the page now showing. glass_text has the reasoning; this is the one
+    // place Settings asks it, so every label on every page gets the same answer.
+    //
+    // themed_art(): a theme's plate or glass is up, so the glass is ringed by the theme's
+    // bezel and text keeps to the shorter radius.
+    bool themed_art() { return !s_systemChrome && (s_plateImg || s_ovImg); }
+    // Widest a centred line spanning y0..y1 (from the centre) may be on this page.
+    float glass_w(float y0, float y1) { return glass_text::width(glass_text::radius(themed_art()), y0, y1); }
+    // No row is wider than the theme's highlight bar, the design's own statement of how wide
+    // a row is. Floored, because hlW is not clamped anywhere and a design with a small hidden
+    // pill should not cut "Back" to "B...".
+    constexpr float ROW_CAP_MIN = 200.0f;
+    float row_cap() { return fmaxf(ROW_CAP_MIN, (float)chrome().hlW); }
+    // A fixed label (not a wheel row) centred `y` px from the middle: as wide as the glass
+    // allows across `lines` lines of its face, at most `maxW`, wrapped or dot-cut to that.
+    // Called at refresh time rather than once at build, because the radius depends on which
+    // chrome the page is showing in.
+    void fit_fixed(lv_obj_t *l, int y, int lines, float maxW) {
+        if (!l) return;
+        const float half = lines * lv_font_get_line_height(lv_obj_get_style_text_font(l, 0)) * 0.5f;
+        lv_obj_set_width(l, (lv_coord_t)fmaxf(60.0f, fminf(maxW, glass_w(y - half, y + half))));
+        lv_label_set_long_mode(l, lines > 1 ? LV_LABEL_LONG_WRAP : LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(l, LV_ALIGN_CENTER, 0, y);
+    }
+
     // Every one of the 7 highlight pills (main menu + the 6 sub-lists below)
     // calls this right after lv_obj_create(), so a Launch Kit push's highlight
     // style is identical everywhere instead of only the top-level list —
@@ -629,6 +656,33 @@ namespace {
         if (strcmp(shown, buf) != 0) lv_label_set_text(lbl, buf);
     }
 
+    // The text fit_label() remembers: the label's full text, whether or not it is currently
+    // showing a cut of it.
+    const char *full_text(lv_obj_t *lbl) {
+        const char *shown = lv_label_get_text(lbl);
+        const char *full  = (const char *)lv_obj_get_user_data(lbl);
+        return (full && (strcmp(shown, full) == 0 || is_cut_of(shown, full))) ? full : shown;
+    }
+    // The largest compiled size, no bigger than `font`, at which this row fits maxW. 12 px is
+    // the floor; past that fit_label cuts it.
+    const lv_font_t *fit_stock_font(lv_obj_t *lbl, const lv_font_t *font, float maxW) {
+        static const lv_font_t *const LADDER[] = { &lv_font_montserrat_20, &lv_font_montserrat_18,
+                                                   &lv_font_montserrat_16, &lv_font_montserrat_14,
+                                                   &lv_font_montserrat_12 };
+        const char *txt = full_text(lbl);
+        const lv_font_t *last = font;
+        bool started = false;
+        for (const lv_font_t *f : LADDER) {
+            if (f == font) started = true;
+            if (!started) continue;
+            last = f;
+            lv_point_t sz;
+            lv_txt_get_size(&sz, txt, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            if ((float)sz.x <= maxW) return f;
+        }
+        return last;
+    }
+
     void wheel_layout(lv_obj_t **items, int count, int sel, lv_obj_t *hl) {
 #if CUSTOM_HAS_SETTINGS
         // A Launch Kit push draws every item itself, on the shared glow-capable
@@ -673,9 +727,26 @@ namespace {
             // line and a second would land on its neighbour. This is the rule the WiFi
             // list has had since it was built, applied to every wheel; until now the other
             // pages simply drew off the glass, which a big themed face made easy to do.
-            constexpr float ROW_MARGIN = 26.0f;
-            const float chord = 2.0f * sqrtf(fmaxf(0.0f, 233.0f * 233.0f - sy * sy));
-            const float rowMaxW = fmaxf(80.0f, chord - 2.0f * fabsf(sx) - 2.0f * ROW_MARGIN);
+            //
+            // 2026-11-29: two more limits, both from Steam Punk on Zion's Orb. The chord is now
+            // taken at the row's top or bottom EDGE rather than its middle, and on the radius
+            // glass_text gives for this page, which is shorter when a theme's plate paints a
+            // bezel: the stock 207 px ran rows over Steam Punk's brass ring, which starts
+            // about 180 px out. And no row is wider than the theme's own highlight (row_cap),
+            // because that bar is the design's statement of how wide a row is.
+            const int ad = abs(d);
+            const lv_font_t *font;
+            if      (ad == 0) font = &lv_font_montserrat_20;
+            else if (ad == 1) font = &lv_font_montserrat_16;
+            else              font = &lv_font_montserrat_14;
+            const Chrome &ch = chrome();
+            const lv_font_t *labelFont = font;
+#if CUSTOM_HAS_SETTINGS
+            if (ch.themed) labelFont = (i == sel) ? theme_font::settings_sel() : theme_font::settings_item();
+#endif
+            const float halfH = lv_font_get_line_height(labelFont) * 0.5f;
+            const float rowMaxW = fmaxf(80.0f, fminf(row_cap(),
+                glass_w(sy - halfH, sy + halfH) - 2.0f * fabsf(sx)));
             // The plain-label path (stock look, or a theme without glow): a fixed ONE-LINE
             // box and LVGL's end-dot long mode. The themed painter below takes the same
             // width instead.
@@ -687,16 +758,10 @@ namespace {
             // and the first line no longer fit a box one small line tall, so the whole row
             // became "...". That is the "three dots for each theme" Zion saw in the Theme
             // picker, and it came and went with whichever face the label held before.
-            const int ad = abs(d);
-            const lv_font_t *font;
-            if      (ad == 0) font = &lv_font_montserrat_20;
-            else if (ad == 1) font = &lv_font_montserrat_16;
-            else              font = &lv_font_montserrat_14;
-            const Chrome &ch = chrome();
-            const lv_font_t *labelFont = font;
-#if CUSTOM_HAS_SETTINGS
-            if (ch.themed) labelFont = (i == sel) ? theme_font::settings_sel() : theme_font::settings_item();
-#endif
+            // A stock row too long for its width steps down the compiled ladder before it is
+            // cut, the way a person setting type would. A theme's face is baked at one size,
+            // so the themed painter shrinks its glyphs instead (settings_text::draw_item).
+            if (labelFont == font) labelFont = fit_stock_font(items[i], font, rowMaxW);
             lv_obj_set_style_text_font(items[i], labelFont, 0);
             lv_obj_set_size(items[i], (lv_coord_t)lroundf(rowMaxW), lv_font_get_line_height(labelFont));
             lv_obj_set_style_text_align(items[i], LV_TEXT_ALIGN_CENTER, 0);
@@ -738,7 +803,9 @@ namespace {
             // Positioned above like every other row, so anything reading these objects'
             // geometry still finds them where it expects; simply not drawn.
             if (offDial) continue;
-            settings_text::draw_item(lv_label_get_text(items[i]), 233.0f + sx, 233.0f + sy,
+            // The FULL text (fit_label keeps it on the user data), not the label's cut copy:
+            // the painter shrinks a long row before it cuts one, so it needs every letter.
+            settings_text::draw_item(full_text(items[i]), 233.0f + sx, 233.0f + sy,
                                      lv_color_hex(i == sel ? ch.selColor : ch.itemColor), rowOpa,
                                      i == sel ? ch.selGlow : ch.itemGlow,
                                      lv_color_hex(i == sel ? ch.selGlowColor : ch.itemGlowColor),
@@ -955,24 +1022,39 @@ namespace {
         if (s_knownCount > WIFI_KNOWN_MAX) s_knownCount = WIFI_KNOWN_MAX;
     }
 
-    // The note line: a fixed box at 124 px above centre, where the glass is ~394 px wide.
-    // Cut to fit with "...", never wrapped into the wheel below it. No copy is kept on the
-    // label (fit_label does that): every caller passes the full text again.
-    constexpr int X_NOTE_W = 340;
+    // The note line: what the page is telling you ("on HomeNet", "The Orb is on that one.
+    // Join another first."). Up to TWO lines now, wrapped, hanging down from a fixed top so a
+    // second line grows towards the wheel rather than into the title above it; the wheel's
+    // nearest row is ~60 px further down on every stock and themed geometry tried. The width
+    // is the glass at the note's lowest line, so it stays inside the bezel a theme paints.
+    // It was a fixed 340 px box cut to one line, which on Steam Punk ran both ends of the
+    // line over the brass ring. Anything still too long after two lines is cut with "...".
+    // No copy is kept on the label (fit_label does that): every caller passes the full text.
+    constexpr int X_NOTE_TOP   = -132;   // top of the first line, from the centre
+    constexpr int X_NOTE_LINES = 2;
     void set_note(const char *text) {
         const lv_font_t *f = &lv_font_montserrat_14;
+        const int lh = lv_font_get_line_height(f);
+        const lv_coord_t w = (lv_coord_t)fminf(row_cap(),
+            glass_w((float)X_NOTE_TOP, (float)(X_NOTE_TOP + X_NOTE_LINES * lh)));
         char buf[76];
         snprintf(buf, sizeof(buf), "%s", text ? text : "");
         size_t keep = strlen(buf);
         lv_point_t sz;
-        lv_txt_get_size(&sz, buf, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-        while (sz.x > X_NOTE_W && keep > 1) {
+        lv_txt_get_size(&sz, buf, f, 0, 0, w, LV_TEXT_FLAG_NONE);
+        while (sz.y > X_NOTE_LINES * lh && keep > 1) {
             --keep;
             while (keep > 1 && buf[keep - 1] == ' ') --keep;
             memcpy(buf + keep, "...", 4);
-            lv_txt_get_size(&sz, buf, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            lv_txt_get_size(&sz, buf, f, 0, 0, w, LV_TEXT_FLAG_NONE);
         }
+        lv_obj_set_width(s_xNote, w);
         lv_label_set_text(s_xNote, buf);
+        // The theme's row ink when themed: the stock grey all but vanished on Steam Punk's
+        // parchment. Stock keeps its grey.
+        const Chrome &c = chrome();
+        lv_obj_set_style_text_color(s_xNote, c.themed ? lv_color_hex(c.itemColor) : C_GREY, 0);
+        lv_obj_align(s_xNote, LV_ALIGN_TOP_MID, 0, SCREEN_H / 2 + X_NOTE_TOP);
     }
 
     void refresh_x() {
@@ -1090,6 +1172,7 @@ namespace {
         // you set is the location it uses - and it used to be legible only on the splash,
         // for three seconds, at the bottom of a crowded dial.
         if (s_lmCoords) lv_label_set_text(s_lmCoords, s_homeCoords[0] ? s_homeCoords : "location not set");
+        fit_fixed(s_lmCoords, -100, 1, row_cap());
         // Hidden rather than blank when nothing has named this position: an Orb given bare
         // coordinates over the cable genuinely does not know, and an empty line in the
         // primary ink reads as something failing to load.
@@ -1097,6 +1180,9 @@ namespace {
             char city[48] = "";
             if (host_location_name(city, sizeof(city))) {
                 lv_label_set_text(s_lmCity, city);
+                // A place name can be anything the geocoder says; at 122 px up a long one
+                // ran past the glass.
+                fit_fixed(s_lmCity, -122, 1, row_cap());
                 lv_obj_clear_flag(s_lmCity, LV_OBJ_FLAG_HIDDEN);
             } else {
                 lv_obj_add_flag(s_lmCity, LV_OBJ_FLAG_HIDDEN);
@@ -1135,6 +1221,8 @@ namespace {
     }
 
     void refresh_recent() {
+        fit_fixed(s_recName, -14, 1, row_cap());
+        fit_fixed(s_recCoord, 20, 1, row_cap());
         if (s_recCount == 0) {
             lv_label_set_text(s_recName, "No recent cities");
             lv_label_set_text(s_recCoord, "search to add one");
@@ -2589,14 +2677,15 @@ void settingsview::init() {
     // is, what a second push will do. Always shown, like the Location page's readout.
     s_xNote = lv_label_create(s_xPage);
     lv_label_set_text(s_xNote, "");
-    // One line, cut by measuring in set_note() rather than by LVGL's dot mode, which wraps
-    // first and then cut a too-long line to bare "..." on this box.
+    // Wrapped to at most two lines, cut by measuring in set_note() rather than by LVGL's dot
+    // mode, which wraps first and then cut a too-long line to bare "..." on a one-line box.
+    // Width, colour and position are set there, because they depend on the page's chrome.
     lv_obj_set_style_text_font(s_xNote, &lv_font_montserrat_14, 0);
-    lv_label_set_long_mode(s_xNote, LV_LABEL_LONG_CLIP);
-    lv_obj_set_size(s_xNote, X_NOTE_W, lv_font_get_line_height(&lv_font_montserrat_14));
+    lv_label_set_long_mode(s_xNote, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(s_xNote, (lv_coord_t)ROW_CAP_MIN);
     lv_obj_set_style_text_color(s_xNote, C_GREY, 0);
     lv_obj_set_style_text_align(s_xNote, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_xNote, LV_ALIGN_CENTER, 0, -124);
+    lv_obj_align(s_xNote, LV_ALIGN_TOP_MID, 0, SCREEN_H / 2 + X_NOTE_TOP);
     s_xHl = lv_obj_create(s_xPage);
     style_highlight(s_xHl);
     for (int i = 0; i < X_MAX; ++i) {

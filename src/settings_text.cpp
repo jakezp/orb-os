@@ -30,18 +30,21 @@ inline float glyph_alpha4(const uint8_t *bmp, int bw, int x, int y) {
     const uint8_t nib = (bit & 4) ? (byte & 0x0F) : (byte >> 4);
     return nib * 17.0f;
 }
+// `scale` shrinks the glyph about its centre (1 = as baked). Sampling is already bilinear, so
+// a modest reduction stays smooth; draw_item never asks for less than MIN_FIT_SCALE.
 void blit_glyph(const uint8_t *bmp, int bw, int bh, float destCx, float destCy,
-                lv_color_t col, lv_opa_t maxOpa) {
-    if (!bmp || bw <= 0 || bh <= 0 || !s_buf) return;
+                lv_color_t col, lv_opa_t maxOpa, float scale = 1.0f) {
+    if (!bmp || bw <= 0 || bh <= 0 || !s_buf || scale <= 0.0f) return;
     uint8_t *buf = (uint8_t *)s_buf;
-    const float reach = sqrtf((bw * 0.5f) * (bw * 0.5f) + (bh * 0.5f) * (bh * 0.5f)) + 1.0f;
+    const float inv = 1.0f / scale;
+    const float reach = sqrtf((bw * 0.5f) * (bw * 0.5f) + (bh * 0.5f) * (bh * 0.5f)) * scale + 1.0f;
     const int x0 = (int)fmaxf(0.0f, destCx - reach), x1 = (int)fminf((float)SCREEN_W - 1, destCx + reach);
     const int y0 = (int)fmaxf(0.0f, destCy - reach), y1 = (int)fminf((float)SCREEN_H - 1, destCy + reach);
     const float pivotX = bw * 0.5f, pivotY = bh * 0.5f;
     for (int dy = y0; dy <= y1; ++dy) {
-        const float sy = dy - destCy + pivotY;
+        const float sy = (dy - destCy) * inv + pivotY;
         for (int dx = x0; dx <= x1; ++dx) {
-            const float sx = dx - destCx + pivotX;
+            const float sx = (dx - destCx) * inv + pivotX;
             const int ix = (int)floorf(sx), iy = (int)floorf(sy);
             if (ix < -1 || iy < -1 || ix >= bw || iy >= bh) continue;
             const float fx = sx - ix, fy = sy - iy;
@@ -61,7 +64,7 @@ void blit_glyph(const uint8_t *bmp, int bw, int bh, float destCx, float destCy,
     }
 }
 void blit_glyph_glow(const uint8_t *bmp, int bw, int bh, float destCx, float destCy,
-                     lv_color_t glowCol, int glow, lv_opa_t itemOpa) {
+                     lv_color_t glowCol, int glow, lv_opa_t itemOpa, float scale) {
     if (glow <= 0) return;
     static const float dirs[8][2] = { {1,0},{-1,0},{0,1},{0,-1},{0.707f,0.707f},{-0.707f,0.707f},{0.707f,-0.707f},{-0.707f,-0.707f} };
     const int rings = 3;
@@ -70,7 +73,7 @@ void blit_glyph_glow(const uint8_t *bmp, int bw, int bh, float destCx, float des
         if (r <= 0) continue;
         const lv_opa_t opa = (lv_opa_t)((90 / ri) * itemOpa / 255);
         for (int di = 0; di < 8; ++di)
-            blit_glyph(bmp, bw, bh, destCx + dirs[di][0] * r, destCy + dirs[di][1] * r, glowCol, opa);
+            blit_glyph(bmp, bw, bh, destCx + dirs[di][0] * r, destCy + dirs[di][1] * r, glowCol, opa, scale);
     }
 }
 
@@ -175,12 +178,20 @@ void draw_item(const char *strIn, float x, float y, lv_color_t color, lv_opa_t o
         w[i] = lv_font_get_glyph_dsc(font, &g, (uint32_t)(uint8_t)strIn[i], 0) ? (float)g.adv_w : 0.0f;
         total += w[i];
     }
-    if (maxW > 0.0f && total > maxW) {
+    // SHRINK before cutting. A theme's face is baked at one size, so there is no smaller rung
+    // to step down to the way the stock rows do; the glyphs are drawn smaller instead, down to
+    // MIN_FIT_SCALE, and only a row still too long after that loses letters. Steam Punk's
+    // "Alerts   New + emergencies" now reads whole rather than as "Alerts   New + em...".
+    constexpr float MIN_FIT_SCALE = 0.78f;
+    float scale = 1.0f;
+    if (maxW > 0.0f && total > maxW) scale = fmaxf(MIN_FIT_SCALE, maxW / total);
+    const float room = (scale > 0.0f) ? maxW / scale : maxW;   // maxW in unscaled glyph units
+    if (maxW > 0.0f && total > room) {
         lv_font_glyph_dsc_t gd;
         const float dot = lv_font_get_glyph_dsc(font, &gd, (uint32_t)'.', 0) ? (float)gd.adv_w : 4.0f;
         int keep = cap0;
         float kept = total;
-        while (keep > 1 && kept + 3.0f * dot > maxW) { --keep; kept -= w[keep]; }
+        while (keep > 1 && kept + 3.0f * dot > room) { --keep; kept -= w[keep]; }
         // Do not end on a space: "Chime sound ..." reads worse than "Chime sound..."
         while (keep > 1 && strIn[keep - 1] == ' ') { --keep; kept -= w[keep]; }
         memcpy(buf, strIn, (size_t)keep);
@@ -190,7 +201,7 @@ void draw_item(const char *strIn, float x, float y, lv_color_t color, lv_opa_t o
         for (int i = keep; i < cap; ++i) w[i] = dot;
         total = kept + 3.0f * dot;
     }
-    const float startX = x - total / 2.0f;
+    const float startX = x - total * scale / 2.0f;
     const float lineH = (float)lv_font_get_line_height(font), desc = (float)font->base_line;
     const float halfMid = (lineH - 2.0f * desc) * 0.5f;
 
@@ -200,13 +211,13 @@ void draw_item(const char *strIn, float x, float y, lv_color_t color, lv_opa_t o
         if (lv_font_get_glyph_dsc(font, &g, (uint32_t)(uint8_t)str[i], 0)) {
             const uint8_t *bmp = lv_font_get_glyph_bitmap(font, (uint32_t)(uint8_t)str[i]);
             if (bmp && g.box_w && g.box_h) {
-                const float destCx = cx + (float)g.ofs_x + (float)g.box_w * 0.5f;
-                const float destCy = y + halfMid - (float)g.ofs_y - (float)g.box_h * 0.5f;
-                blit_glyph_glow(bmp, g.box_w, g.box_h, destCx, destCy, glowCol, glow, opa);
-                blit_glyph(bmp, g.box_w, g.box_h, destCx, destCy, color, opa);
+                const float destCx = cx + ((float)g.ofs_x + (float)g.box_w * 0.5f) * scale;
+                const float destCy = y + (halfMid - (float)g.ofs_y - (float)g.box_h * 0.5f) * scale;
+                blit_glyph_glow(bmp, g.box_w, g.box_h, destCx, destCy, glowCol, glow, opa, scale);
+                blit_glyph(bmp, g.box_w, g.box_h, destCx, destCy, color, opa, scale);
             }
         }
-        cx += w[i];
+        cx += w[i] * scale;
     }
     lv_obj_invalidate(s_canvas);
 #else
