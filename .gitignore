@@ -14,6 +14,8 @@
 *.map
 build/
 dist/
+# tools/build_web.sh output (covered by build/ above; named so it stays ignored if that moves)
+build/web/
 
 # Secrets (WiFi creds live in NVS on the device, never in the repo)
 secrets.h

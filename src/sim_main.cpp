@@ -53,6 +53,16 @@
 #include "native_http.h"
 #include <ArduinoJson.h>
 #include <string>
+#ifdef __EMSCRIPTEN__
+// The browser build (tools/build_web.sh, page shell tools/web/index.html): the same
+// simulator compiled to WebAssembly and drawn into a 466x466 canvas, for theme work. What
+// differs is marked __EMSCRIPTEN__ and gathered in the "browser build" block before main():
+// no bezel window or capture modes, input from the page (knob keys and buttons, the mouse
+// as a finger through touch_input), no network (net_fetch.cpp), and a restart that starts
+// a fresh instance of the module instead of re-exec'ing a process.
+#include <emscripten.h>
+#include "touch_input.h"
+#endif
 
 // ---- host_* stubs (sim only): Settings reads these at render time; the real
 // definitions live in main.cpp, which isn't part of the native build. Fake,
@@ -249,6 +259,38 @@ void  host_set_range_km(float km);   // defined below, once g_set/g_mockAcs are 
 static SDL_Window   *s_win = NULL;
 static SDL_Renderer *s_ren = NULL;
 static SDL_Texture  *s_tex = NULL;   // the 466x466 LVGL framebuffer
+#ifdef __EMSCRIPTEN__
+// The round glass, in the pixels. The LVGL buffer is a square and only its inscribed circle
+// exists on the device. A page can round the canvas off with CSS, but Firefox composites a
+// WebGL canvas without applying border-radius, overflow or clip-path to it, so each
+// presented frame is multiplied by this mask (opaque inside the circle, clear outside, a
+// pixel of soft edge) on a canvas with an alpha channel. From Doug Greenhough's port.
+static SDL_Texture *s_roundMask = NULL;
+
+static void web_make_round_mask() {
+    const int n = SIM_W;
+    uint32_t *px = (uint32_t *)malloc((size_t)n * n * 4);
+    if (!px) return;
+    const float c = (n - 1) / 2.0f, r = n / 2.0f;
+    for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) {
+            const float d = sqrtf((x - c) * (x - c) + (y - c) * (y - c));
+            float a = r - d;                      // > 1 well inside, < 0 outside
+            a = a < 0 ? 0 : (a > 1 ? 1 : a);
+            px[y * n + x] = ((uint32_t)lroundf(a * 255.0f) << 24) | 0x00FFFFFF;   // ARGB
+        }
+    s_roundMask = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, n, n);
+    if (s_roundMask) {
+        SDL_UpdateTexture(s_roundMask, NULL, px, n * 4);
+        // dst = dst * mask.alpha, colour and alpha alike: premultiplied output, which is
+        // what a WebGL canvas hands the browser by default.
+        SDL_SetTextureBlendMode(s_roundMask, SDL_ComposeCustomBlendMode(
+            SDL_BLENDFACTOR_ZERO, SDL_BLENDFACTOR_SRC_ALPHA, SDL_BLENDOPERATION_ADD,
+            SDL_BLENDFACTOR_ZERO, SDL_BLENDFACTOR_SRC_ALPHA, SDL_BLENDOPERATION_ADD));
+    }
+    free(px);
+}
+#endif
 
 // Copy what is on screen into a file. Written once because there were three copies of it
 // already and --newsshot would have made a fourth, which is three too many places for a
@@ -353,6 +395,9 @@ static void sdl_flush(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *px)
     if (!g_composite && lv_disp_flush_is_last(drv)) {
         SDL_RenderClear(s_ren);
         SDL_RenderCopy(s_ren, s_tex, NULL, NULL);
+#ifdef __EMSCRIPTEN__
+        if (s_roundMask) SDL_RenderCopy(s_ren, s_roundMask, NULL, NULL);   // cut the circle
+#endif
         SDL_RenderPresent(s_ren);
     }
     lv_disp_flush_ready(drv);
@@ -725,6 +770,16 @@ static char **s_argv = nullptr;
 static void sim_restart() {
     printf("[sim] restarting...\n");
     fflush(stdout);
+#ifdef __EMSCRIPTEN__
+    // A page has no process to re-exec. The page starts a fresh instance of the module
+    // instead, after the same 700 ms hold the device gives its notice, carrying the in-memory
+    // card and the /tmp choice files (theme slug, stock skin) across. That is what a reboot
+    // is: every static reset and the splash replayed. Whatever is on the canvas now (the
+    // restart notice, already presented by sdl_flush) is this instance's last frame.
+    emscripten_cancel_main_loop();
+    EM_ASM({ if (Module.onOrbRestart) setTimeout(function() { Module.onOrbRestart(); }, 700); });
+    emscripten_exit_with_live_runtime();   // unwind out of whoever called us, as execvp never returns
+#endif
     // lv_refr_now() (called by whoever triggered this, e.g. the theme-restart notice)
     // only updates LVGL's own texture — in composite mode that never reaches the screen
     // until the next present_composite(), which was never going to happen once we exec.
@@ -770,6 +825,138 @@ static void poll_updating_overlay(uint32_t now) {
     if (stat(UPDATING_FLAG, &st) == 0) lv_obj_clear_flag(s_updatingOverlay, LV_OBJ_FLAG_HIDDEN);
     else                               lv_obj_add_flag(s_updatingOverlay, LV_OBJ_FLAG_HIDDEN);
 }
+
+// The mock half of each main-loop pass: a 1 Hz "ADS-B poll" of the drifting aircraft and
+// the status/settings readouts, and mock answers to route lookups. Shared by the desktop
+// loop and the browser build's frame (web_frame) so the two cannot drift.
+static void sim_mock_tick(Uint32 now, Uint32 &lastData) {
+    if (now - lastData >= 1000) {       // simulate a 1 Hz ADS-B poll
+        lastData = now;
+        mock_step(1.0);
+        radar::update(g_mockAcs, g_set);
+        ui_on_data_updated();
+        char clk[8];
+        snprintf(clk, sizeof(clk), "14:%02d", (int)((now / 1000) % 60));  // mock clock
+        ui_set_status(true, true, -58, clk);   // mock: connected, fresh, strong signal
+        ui_set_battery(78, false, true);   // mock battery
+        ui_set_date("08 Jun 2026");        // mock date
+        // The SHAPE main.cpp:3227 actually sends, coordinate tail included. It used to
+        // stop at the IP, which is the reason the run-on address line was never visible
+        // here: the real string is 24 characters longer and overflows the dial, the mock
+        // very nearly fit. A mock shorter than the thing it stands in for hides exactly
+        // the faults it exists to catch.
+        settingsview::setNetInfo("Configure at " ORB_MDNS_ADDR "\n192.168.1.42");
+        settingsview::setHomeCoords(28.53830, -81.37920, true);   // the Location readout
+    }
+    // fulfil route lookups with a mock (the sim has no network)
+    char wc[12];
+    if (route_pending(wc, sizeof(wc), lv_tick_get())) {
+        static const char *cities[] = { "Madrid", "London", "Paris", "Berlin",
+                                        "Rome", "Lisbon", "Amsterdam", "Dublin" };
+        int h = 0;
+        for (const char *p = wc; *p; ++p) h += (unsigned char)*p;
+        route_store(wc, cities[h % 8], cities[(h / 2 + 3) % 8]);
+    }
+}
+
+#ifdef __EMSCRIPTEN__
+// ---- the browser build ------------------------------------------------------------------
+// One loop, as the desktop has: web_frame runs on every requestAnimationFrame
+// (emscripten_set_main_loop) and does what the desktop's interactive pass does, in the
+// device's order. The page (tools/web/index.html) owns the keyboard, its own buttons and
+// the pointer, and reaches the simulator only through the orb_* exports below. Each one
+// queues, through the same simknob:: and touch_input:: inputs the desktop and the device
+// use, and web_frame applies them, so an input can never land in the middle of a frame.
+namespace web {
+    Uint32 s_last = 0, s_lastData = 0;
+    int    s_rockStage = 0;      // 1: the first detent of a rock is in, the return is due
+    Uint32 s_rockAt = 0;
+    int    s_selectApp = -1;
+    bool   s_restart = false;
+}
+
+extern "C" {
+// Knob: detents (+ clockwise), and the button's two edges. Down and up are separate so a
+// held key or button holds the knob, which is what the 8 s restart hold and any app that
+// reads a hold see.
+EMSCRIPTEN_KEEPALIVE void orb_turn(int detents) { if (detents) simknob::injectTurn(detents); }
+EMSCRIPTEN_KEEPALIVE void orb_button(int down) { simknob::injectPress(down != 0, SDL_GetTicks()); }
+// The rock, performed as a hand does it: one detent left, then one back 80 ms later, which
+// knob.cpp's rule (and sim_knob's copy of it) reads as the gesture. As on the device, the
+// first detent reaches the app before the reversal is recognised. From Doug Greenhough's port.
+EMSCRIPTEN_KEEPALIVE void orb_rock() {
+    if (web::s_rockStage) return;
+    simknob::injectTurn(-1);
+    web::s_rockStage = 1;
+    web::s_rockAt = SDL_GetTicks();
+}
+// The pointer as a finger: down/up and where, in the 466 px coordinates of the screen.
+EMSCRIPTEN_KEEPALIVE void orb_pointer(int down, int x, int y) { touch_input::webPointer(down != 0, x, y); }
+// The RESTART button of the desktop window: a reboot without the 8 s hold.
+EMSCRIPTEN_KEEPALIVE void orb_restart() { web::s_restart = true; }
+// The roster, for the page's app picker.
+EMSCRIPTEN_KEEPALIVE int orb_app_count() { return app_shell::count(); }
+EMSCRIPTEN_KEEPALIVE const char *orb_app_name(int i) { return app_shell::nameAt(i); }
+EMSCRIPTEN_KEEPALIVE int orb_app_hidden(int i) { return app_shell::hiddenAt(i) ? 1 : 0; }
+EMSCRIPTEN_KEEPALIVE int orb_app_current() { return app_shell::index(); }
+EMSCRIPTEN_KEEPALIVE void orb_select_app(int i) { web::s_selectApp = i; }
+// The theme being worn ("" for Stock), as theme_select resolved it at boot.
+EMSCRIPTEN_KEEPALIVE const char *orb_theme_slug() { return theme_select::activeSlug(); }
+// Called by the page on an instance it is about to drop (a reboot, or another theme picked
+// on the page): no more frames, and SDL takes its listeners off the page with it.
+EMSCRIPTEN_KEEPALIVE void orb_shutdown() { emscripten_cancel_main_loop(); SDL_Quit(); }
+}
+
+static void web_frame() {
+    using namespace web;
+    // The page owns the input; SDL's own queue is drained so it cannot grow.
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {}
+    if (s_restart) { s_restart = false; sim_restart(); }   // does not return
+    const Uint32 now = SDL_GetTicks();
+    if (s_rockStage == 1 && now - s_rockAt >= 80) { simknob::injectTurn(+1); s_rockStage = 2; }
+    else if (s_rockStage == 2 && now - s_rockAt >= 600) s_rockStage = 0;   // one rock at a time
+
+    // The desktop's network step, kept for parity: with no network it fails at once and
+    // News shows its own empty state.
+    static Uint32 lastNet = 0;
+    if (now - lastNet > 400) {
+        lastNet = now;
+        if (intelview::fetchStep()) intelview::onHeadlinesReady();
+    }
+    lv_tick_inc(now - s_last);
+    s_last = now;
+    simknob::tick(now);
+    if (knob::takeLongPress()) sim_restart();   // a real 8 s hold, as on the desktop
+    const int32_t kd = knob::takeDelta();
+    const bool pressed = knob::takePress();
+    input_router::dispatch((int)kd, pressed);
+    touch_input::poll(false);                   // after the knob, before tick(): main.cpp's order
+    input_router::tick();
+    if (s_selectApp >= 0) {
+        const int i = s_selectApp;
+        s_selectApp = -1;
+        if (i < app_shell::count()) {
+            if (app_shell::browsing()) app_shell::browsePress();   // close the switcher first
+            app_shell::selectApp(i);
+        }
+    }
+    poll_updating_overlay(now);
+    pet_store::loop(petview::shown());
+    sim_mock_tick(now, s_lastData);
+    wind_notice::animate();
+    lv_timer_handler();
+}
+
+static void web_run() {
+    web::s_last = web::s_lastData = SDL_GetTicks();
+    // The roster exists from here on: the page builds its app picker from it.
+    EM_ASM({ if (typeof Module.onOrbReady === 'function') Module.onOrbReady(); });
+    // 0 fps = requestAnimationFrame. simulate_infinite_loop = 1: main() does not return,
+    // so nothing it built on its stack goes away under the frames.
+    emscripten_set_main_loop(web_frame, 0, 1);
+}
+#endif  // __EMSCRIPTEN__
 
 int main(int argc, char **argv) {
     s_argc = argc; s_argv = argv;   // kept for sim_restart()'s execvp()
@@ -862,7 +1049,15 @@ int main(int argc, char **argv) {
         return 1;
     }
     int reqW = SIM_W, reqH = SIM_H;
-    if (interactive) {   // size the window to the (cropped, centered) Orb render + control strip.
+#ifdef __EMSCRIPTEN__
+    // Just the 466x466 screen: the page draws its own frame and controls around the canvas.
+    // SDL listens for keys on the canvas only, so the page's own inputs keep theirs.
+    SDL_SetHint(SDL_HINT_EMSCRIPTEN_KEYBOARD_ELEMENT, "#canvas");
+    const bool sizeForChrome = false;
+#else
+    const bool sizeForChrome = interactive;
+#endif
+    if (sizeForChrome) {   // size the window to the (cropped, centered) Orb render + control strip.
         // Cap at 620px tall: the live screen is a fixed 466x466 buffer, and blowing the window
         // up much bigger than that just magnifies it for no gain (and, pre-linear-filter, is what
         // made the clock face look pixelated).
@@ -886,18 +1081,39 @@ int main(int argc, char **argv) {
     }
     // Open in the top-left corner (small margin so the title bar clears the macOS
     // menu bar) rather than centred, so it doesn't hide behind the browser.
+#ifdef __EMSCRIPTEN__
+    EM_ASM({ Module.orbPageTitle = document.title; });   // SDL retitles the page after its window
+    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);            // a canvas with alpha, for the round mask
+#endif
     s_win = SDL_CreateWindow("The Orb OS (sim)",
                              24, 44,
-                             reqW, reqH, SDL_WINDOW_ALLOW_HIGHDPI);
+                             reqW, reqH,
+#ifdef __EMSCRIPTEN__
+                             // The Orb has 466 real pixels: draw exactly those and let the page's
+                             // CSS scale the canvas. With ALLOW_HIGHDPI the canvas buffer follows
+                             // devicePixelRatio at start-up, and a later change (another screen, a
+                             // zoom) magnified the picture. From Doug Greenhough's port.
+                             0
+#else
+                             SDL_WINDOW_ALLOW_HIGHDPI
+#endif
+                             );
     s_ren = SDL_CreateRenderer(s_win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!s_win || !s_ren) {
         printf("[sim] window/renderer creation failed: %s\n", SDL_GetError());
         return 1;
     }
+#ifdef __EMSCRIPTEN__
+    EM_ASM({ if (Module.orbPageTitle) document.title = Module.orbPageTitle; });
+#endif
     SDL_RenderSetLogicalSize(s_ren, reqW, reqH);
     s_tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_RGB565,
                               SDL_TEXTUREACCESS_STREAMING, SIM_W, SIM_H);
+#ifdef __EMSCRIPTEN__
+    web_make_round_mask();
+#else
     if (interactive) setup_chrome();   // load frame + font + buttons; sets g_composite
+#endif
     printf("[sim] SDL video driver: %s\n", SDL_GetCurrentVideoDriver());
 
     lv_init();
@@ -914,11 +1130,15 @@ int main(int argc, char **argv) {
     disp_drv.ver_res  = SIM_H;
     lv_disp_drv_register(&disp_drv);
 
+#ifndef __EMSCRIPTEN__
+    // The desktop's mouse as an LVGL pointer. The browser build does what the device does
+    // instead: no LVGL pointer at all, the pointer goes through touch_input's gestures.
     static lv_indev_drv_t indev_drv;
     lv_indev_drv_init(&indev_drv);
     indev_drv.type    = LV_INDEV_TYPE_POINTER;
     indev_drv.read_cb = sdl_mouse_read;
     lv_indev_drv_register(&indev_drv);
+#endif
 
     ui_create();
     ui_splash_show();   // ui_create() stopped raising the splash itself; the device shows it after its bake
@@ -1883,6 +2103,10 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+#ifdef __EMSCRIPTEN__
+    web_run();   // schedules the frames; does not return
+    return 0;
+#endif
     Uint32 last = SDL_GetTicks();
     Uint32 lastData = last;
     const Uint32 start = last;
@@ -1972,33 +2196,7 @@ int main(int argc, char **argv) {
             poll_updating_overlay(now);
             pet_store::loop(petview::shown());   // the pet ages on every screen, as on the device
         }
-        if (now - lastData >= 1000) {       // simulate a 1 Hz ADS-B poll
-            lastData = now;
-            mock_step(1.0);
-            radar::update(g_mockAcs, g_set);
-            ui_on_data_updated();
-            char clk[8];
-            snprintf(clk, sizeof(clk), "14:%02d", (int)((now / 1000) % 60));  // mock clock
-            ui_set_status(true, true, -58, clk);   // mock: connected, fresh, strong signal
-            ui_set_battery(78, false, true);   // mock battery
-            ui_set_date("08 Jun 2026");        // mock date
-            // The SHAPE main.cpp:3227 actually sends, coordinate tail included. It used to
-            // stop at the IP, which is the reason the run-on address line was never visible
-            // here: the real string is 24 characters longer and overflows the dial, the mock
-            // very nearly fit. A mock shorter than the thing it stands in for hides exactly
-            // the faults it exists to catch.
-            settingsview::setNetInfo("Configure at " ORB_MDNS_ADDR "\n192.168.1.42");
-            settingsview::setHomeCoords(28.53830, -81.37920, true);   // the Location readout
-        }
-        // fulfil route lookups with a mock (the sim has no network)
-        char wc[12];
-        if (route_pending(wc, sizeof(wc), lv_tick_get())) {
-            static const char *cities[] = { "Madrid", "London", "Paris", "Berlin",
-                                            "Rome", "Lisbon", "Amsterdam", "Dublin" };
-            int h = 0;
-            for (const char *p = wc; *p; ++p) h += (unsigned char)*p;
-            route_store(wc, cities[h % 8], cities[(h / 2 + 3) % 8]);
-        }
+        sim_mock_tick(now, lastData);
         // Same place main.cpp calls it: the crank steps on the loop's clock, not on a timer.
         // The simulator has to make this call too, or --windshot photographs a gauge that
         // nothing ever advanced.

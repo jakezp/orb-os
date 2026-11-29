@@ -23,6 +23,30 @@ check on real hardware.
 
 An OTA env (`esp32-s3-amoled-175-ota`) flashes over WiFi to `theorb.local`.
 
+### The browser build (theme work)
+
+`tools/build_web.sh` compiles the `native` env's source list with Emscripten into
+`build/web/` (gitignored): `orb.js`, `orb.wasm` and the page `tools/web/index.html`. Serve
+it on loopback only, `python3 -m http.server 8765 --bind 127.0.0.1 --directory build/web`.
+It needs emsdk in `~/emsdk`; objects are cached in `~/.cache/orb-os-web/<checkout>/`, one
+locked directory per checkout, so a rebuild is incremental.
+
+- **Screen:** the 466 px LVGL buffer, the round glass cut in the pixels, scaled by CSS.
+- **Input:** keys and page buttons drive `simknob::` (arrows turn, Enter/Space push and
+  hold, R rocks); the pointer is a finger, fed through `touch_input.cpp`'s own gesture
+  rules (tap, drag to scroll, swipe up from the bottom band), as on the device. No LVGL
+  pointer, also as on the device.
+- **Themes:** the page unpacks a `.orb` (or a theme folder) into the module's in-memory
+  card, `/sim/sdcard/themes/<slug>/`, the same path the desktop reads, and reboots wearing
+  it. A reboot (theme switch, Restart, the 8 s hold) is a fresh module instance that gets
+  the card and the `/tmp` choice files back. Nothing is uploaded.
+- **No network:** `net_fetch.cpp` and `native_http.cpp` refuse every request at once, like
+  an Orb with no WiFi. Mock aircraft, the mock forecast and mock routes still show; News,
+  city search, "use my location" and the weather map's tiles come back empty.
+
+Sim-only, behind `__EMSCRIPTEN__` (plus `touch_input.cpp` growing a pointer source). The
+device and desktop builds are unchanged.
+
 ## Input model
 
 **The knob is the input surface.** A KY-040 rotary encoder on the 8-pin header:

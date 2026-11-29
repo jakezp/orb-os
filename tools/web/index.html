@@ -1,0 +1,385 @@
+<!doctype html>
+<!--
+  The Orb OS simulator in a browser, for theme work. Built by tools/build_web.sh, which copies
+  this page next to orb.js / orb.wasm. Serve that folder on loopback:
+
+    python3 -m http.server 8765 --bind 127.0.0.1 --directory build/web
+
+  Everything stays in the page. A theme you load is unpacked into the simulator's in-memory
+  card (/sim/sdcard/themes/<slug>/), the same place the desktop simulator reads sim/sdcard
+  from, and nothing is uploaded anywhere. The simulator has no network in the browser
+  (net_fetch.cpp), so live data screens show their sample or empty states.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Orb OS simulator</title>
+<style>
+  :root { color-scheme: dark; --fg: #e8e2d4; --dim: #9a9488; --line: #3a3530; --accent: #c2410c; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #151517; color: var(--fg); font: 14px/1.45 system-ui, sans-serif; }
+  main { display: flex; flex-wrap: wrap; gap: 28px; padding: 24px; align-items: flex-start; justify-content: center; }
+  .orb { display: flex; flex-direction: column; align-items: center; gap: 16px; }
+  .bezel { width: min(486px, 92vw); aspect-ratio: 1; border-radius: 50%; padding: 10px;
+           background: radial-gradient(circle at 35% 30%, #4a4440, #1d1a18 70%); box-shadow: 0 10px 40px #000a; }
+  #screen { width: 100%; height: 100%; border-radius: 50%; overflow: hidden; background: #000; position: relative; }
+  #screen canvas { width: 100%; height: 100%; display: block; touch-action: none; outline: none; border-radius: 50%; }
+  #screen .msg { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 60px; color: var(--dim); }
+  .knob { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+  button, select, label.btn { background: #221f1c; color: var(--fg); border: 1px solid var(--line); border-radius: 8px;
+           padding: 8px 14px; font: inherit; cursor: pointer; }
+  button:hover, label.btn:hover { background: #2e2a26; }
+  button:active, button.held { background: var(--accent); border-color: #ffb366; }
+  label.btn input { display: none; }
+  .panel { width: min(420px, 92vw); display: flex; flex-direction: column; gap: 18px; }
+  h1 { font-size: 18px; margin: 0; } h2 { font-size: 14px; margin: 0 0 8px; color: var(--dim); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; }
+  section { border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  #themes { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  #themes li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  #themes li.worn .name::after { content: "  (worn)"; color: var(--accent); }
+  .small { color: var(--dim); font-size: 12px; }
+  #drop.over { outline: 2px dashed var(--accent); outline-offset: 4px; }
+  #log { height: 160px; overflow: auto; margin: 0; font: 11px/1.35 ui-monospace, monospace; color: var(--dim); white-space: pre-wrap; }
+  table { border-collapse: collapse; width: 100%; } td { padding: 2px 6px 2px 0; vertical-align: top; } td:first-child { white-space: nowrap; color: var(--fg); } td { color: var(--dim); }
+  kbd { border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; font: 12px ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <div class="orb">
+    <div class="bezel"><div id="screen"><div class="msg">Loading the simulator...</div></div></div>
+    <div class="knob">
+      <button id="left" title="Turn the knob left one detent (Left arrow)">&#x27F2; Left</button>
+      <button id="push" title="Push the knob; hold it to hold the knob (Enter / Space)">Push</button>
+      <button id="right" title="Turn the knob right one detent (Right arrow)">Right &#x27F3;</button>
+      <button id="rock" title="Rock the knob: a detent left and straight back, opens the app menu (R)">Rock</button>
+      <button id="restart" title="Reboot the simulated Orb">Restart</button>
+    </div>
+  </div>
+
+  <div class="panel" id="drop">
+    <div>
+      <h1>The Orb OS simulator</h1>
+      <div class="small">466 px, the same UI code as the Orb. No network in the browser: aircraft, forecast and routes are mock data, News and search come back empty.</div>
+    </div>
+
+    <section>
+      <h2>Theme</h2>
+      <div class="row">
+        <label class="btn">Load .orb file<input type="file" id="orbFile" accept=".orb" multiple></label>
+        <label class="btn">Load theme folder<input type="file" id="themeDir" webkitdirectory></label>
+        <button id="stock" title="Boot with an empty card: the compiled-in Stock look">Stock</button>
+      </div>
+      <div class="small">Or drop .orb files on this panel. Loading a theme puts it on the simulator's in-memory card and reboots wearing it; Settings &gt; Theme switches between loaded themes the way the Orb does. Nothing leaves this page.</div>
+      <ul id="themes"></ul>
+    </section>
+
+    <section>
+      <h2>Screen</h2>
+      <div class="row"><select id="apps" disabled><option>(starting)</option></select><span class="small" id="worn"></span></div>
+    </section>
+
+    <section>
+      <h2>Controls</h2>
+      <table>
+        <tr><td><kbd>&rarr;</kbd> <kbd>&uarr;</kbd> / wheel down</td><td>knob turn right (clockwise)</td></tr>
+        <tr><td><kbd>&larr;</kbd> <kbd>&darr;</kbd> / wheel up</td><td>knob turn left</td></tr>
+        <tr><td><kbd>Enter</kbd> <kbd>Space</kbd></td><td>knob push (hold to hold; 8 s restarts)</td></tr>
+        <tr><td><kbd>R</kbd></td><td>rock (opens the app menu)</td></tr>
+        <tr><td>click the screen</td><td>tap: a push, or an aircraft's card on Flight Tracker</td></tr>
+        <tr><td>drag up / down</td><td>turn left / right on screens that scroll (menu, Settings)</td></tr>
+        <tr><td>swipe up from the bottom edge</td><td>open the app menu</td></tr>
+      </table>
+    </section>
+
+    <section>
+      <h2>Log</h2>
+      <pre id="log"></pre>
+    </section>
+  </div>
+</main>
+
+<script src="orb.js"></script>
+<script>
+'use strict';
+const SCREEN = 466;
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+const logLines = [];
+function log(text) {
+  logLines.push(String(text));
+  if (logLines.length > 300) logLines.splice(0, logLines.length - 300);
+  logEl.textContent = logLines.join('\n');
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ---- themes held by the page, written onto every instance's card ----------------------------
+const themes = new Map();          // slug -> { name, files: [[relPath, Uint8Array]] }
+let carried = {};                  // the /tmp choice files a restart carries across
+const SLUG_FILE = '/tmp/orb_sim_theme_slug';   // theme_select.cpp's NATIVE_SLUG_FILE
+const SKIN_FILE = '/tmp/orb_sim_theme';        // app_theme.cpp's NATIVE_THEME_FILE
+let cardOn = true;                 // false: boot with an empty card (Stock)
+
+const SAFE_SLUG = /^[a-z0-9-]{1,31}$/;   // theme_select's rule: no slash, no dot
+function safeRelPath(p) {
+  return p.length > 0 && p.length < 200 && !p.startsWith('/') && !p.includes('\\') &&
+         p.split('/').every((s) => s && s !== '.' && s !== '..');
+}
+
+// "ORBTHM01", u16 slug length, slug, u16 count, then per file u16 name length, name,
+// u32 size, bytes; little-endian. Same reader as INSTALL_PAGE in main.cpp and
+// tools/install_orb.py.
+function parseOrb(buf) {
+  const u8 = new Uint8Array(buf), dv = new DataView(buf), dec = new TextDecoder();
+  const need = (at, n) => { if (at + n > u8.length) throw new Error('the file is cut short'); };
+  need(0, 8);
+  if (dec.decode(u8.subarray(0, 8)) !== 'ORBTHM01') throw new Error('not an Orb theme file');
+  let at = 8;
+  need(at, 2); const sl = dv.getUint16(at, true); at += 2;
+  need(at, sl); const slug = dec.decode(u8.subarray(at, at + sl)); at += sl;
+  need(at, 2); const n = dv.getUint16(at, true); at += 2;
+  const files = [];
+  for (let i = 0; i < n; i++) {
+    need(at, 2); const nl = dv.getUint16(at, true); at += 2;
+    need(at, nl); const name = dec.decode(u8.subarray(at, at + nl)); at += nl;
+    need(at, 4); const dl = dv.getUint32(at, true); at += 4;
+    need(at, dl); files.push([name, u8.slice(at, at + dl)]); at += dl;
+  }
+  return { slug, files };
+}
+
+function themeName(files, fallback) {
+  const tj = files.find(([n]) => n === 'theme.json');
+  try { if (tj) { const j = JSON.parse(new TextDecoder().decode(tj[1])); if (j.name) return String(j.name); } } catch (e) {}
+  return fallback;
+}
+
+function addTheme(slug, files) {
+  if (!SAFE_SLUG.test(slug)) throw new Error('unsafe theme slug "' + slug + '" (a-z, 0-9 and - only)');
+  const bad = files.find(([n]) => !safeRelPath(n));
+  if (bad) throw new Error('refusing a file outside the theme folder: ' + bad[0]);
+  // theme_select only lists a folder carrying the sentinel a finished install writes.
+  if (!files.some(([n]) => n === '_installed')) files.push(['_installed', new TextEncoder().encode('1')]);
+  const name = themeName(files, slug);
+  themes.set(slug, { name, files });
+  log('[page] loaded theme "' + name + '" (' + slug + '), ' + files.length + ' files, ' +
+      Math.round(files.reduce((s, [, d]) => s + d.length, 0) / 1024) + ' KB');
+  return slug;
+}
+
+function wear(slug) {
+  cardOn = true;
+  carried[SLUG_FILE] = new TextEncoder().encode(slug + '\n');
+  boot();
+}
+
+function renderThemes(worn) {
+  const ul = $('themes');
+  ul.replaceChildren();
+  for (const [slug, t] of themes) {
+    const li = document.createElement('li');
+    if (cardOn && slug === worn) li.className = 'worn';
+    const s = document.createElement('span');
+    s.className = 'name'; s.textContent = t.name + ' ';
+    const k = document.createElement('span'); k.className = 'small'; k.textContent = slug; s.appendChild(k);
+    const b = document.createElement('button'); b.textContent = 'Wear'; b.onclick = () => wear(slug);
+    li.append(s, b); ul.appendChild(li);
+  }
+}
+
+async function loadOrbFiles(fileList) {
+  let last = null;
+  for (const f of fileList) {
+    try { const { slug, files } = parseOrb(await f.arrayBuffer()); last = addTheme(slug, files); }
+    catch (e) { log('[page] ' + f.name + ': ' + e.message); }
+  }
+  if (last) wear(last);
+}
+
+async function loadFolder(fileList) {
+  const all = [...fileList];
+  if (!all.length) return;
+  const top = all[0].webkitRelativePath.split('/')[0];
+  const slug = top.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 31) || 'theme';
+  const files = [];
+  for (const f of all) {
+    const rel = f.webkitRelativePath.split('/').slice(1).join('/');
+    if (!rel || rel.split('/').some((s) => s.startsWith('.'))) continue;   // .DS_Store and friends
+    files.push([rel, new Uint8Array(await f.arrayBuffer())]);
+  }
+  try { if (!files.some(([n]) => n === 'theme.json')) log('[page] note: ' + top + ' has no theme.json'); wear(addTheme(slug, files)); }
+  catch (e) { log('[page] ' + top + ': ' + e.message); }
+}
+
+// ---- the simulator instance ------------------------------------------------------------------
+// One per boot. A restart (a theme switch, the 8 s hold, Restart) drops the instance and makes
+// a fresh one from the same compiled wasm, which is how the Orb reboots: every static reset.
+let inst = null, compiled = null, booting = false;
+function compiledWasm() {
+  if (!compiled) compiled = (async () => {
+    const r = await fetch('orb.wasm');
+    if (!r.ok) throw new Error('orb.wasm: HTTP ' + r.status);
+    return WebAssembly.compile(await r.arrayBuffer());
+  })();
+  return compiled;
+}
+
+function writeCard(M) {
+  const FS = M.FS;
+  FS.mkdirTree('/sim/sdcard/themes');
+  if (cardOn) for (const [slug, t] of themes) {
+    const dir = '/sim/sdcard/themes/' + slug;
+    for (const [rel, data] of t.files) {
+      const path = dir + '/' + rel;
+      FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
+      FS.writeFile(path, data);
+    }
+  }
+  FS.mkdirTree('/tmp');
+  for (const [path, data] of Object.entries(carried)) FS.writeFile(path, data);
+  // ?ORBLAT=..&ORBLON=..&SIM_CITY=..&BIGTEXT=1 pass through, as the desktop takes them from
+  // the environment. Only these: the capture and self-test modes are desktop-only.
+  const q = new URLSearchParams(location.search);
+  for (const k of ['ORBLAT', 'ORBLON', 'SIM_CITY', 'BIGTEXT']) if (q.has(k)) M.ENV[k] = q.get(k);
+}
+
+function carryFrom(M) {
+  carried = {};
+  for (const p of [SLUG_FILE, SKIN_FILE]) {
+    try { carried[p] = M.FS.readFile(p); } catch (e) { /* never written */ }
+  }
+}
+
+async function boot() {
+  if (booting) return;
+  booting = true;
+  const old = inst; inst = null;
+  if (old) { try { old._orb_shutdown(); } catch (e) {} }
+  const screen = $('screen');
+  const canvas = document.createElement('canvas');
+  canvas.id = 'canvas'; canvas.width = SCREEN; canvas.height = SCREEN; canvas.tabIndex = 0;
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  screen.replaceChildren(canvas);
+  $('apps').disabled = true;
+  const cfg = {
+    canvas,
+    print: log, printErr: log,
+    instantiateWasm(imports, done) {
+      compiledWasm().then((m) => WebAssembly.instantiate(m, imports).then((i) => done(i, m)))
+        .catch((e) => fail(e));
+      return {};
+    },
+    preRun: [() => writeCard(cfg)],
+    onOrbReady() { inst = cfg; booting = false; refreshApps(); },
+    onOrbRestart() { carryFrom(cfg); boot(); },
+  };
+  try { await createOrb(cfg); }
+  catch (e) { fail(e); }
+}
+function fail(e) {
+  booting = false;
+  log('[page] the simulator failed to start: ' + (e && e.message || e));
+  const m = document.createElement('div'); m.className = 'msg';
+  m.textContent = 'The simulator failed to start (' + (e && e.message || e) + '). It needs WebGL and WebAssembly.';
+  $('screen').replaceChildren(m);
+}
+
+function refreshApps() {
+  if (!inst) return;
+  const sel = $('apps');
+  sel.replaceChildren();
+  const n = inst._orb_app_count();
+  for (let i = 0; i < n; i++) {
+    const o = document.createElement('option');
+    o.value = i;
+    o.textContent = inst.UTF8ToString(inst._orb_app_name(i)) + (inst._orb_app_hidden(i) ? '  (off in this theme)' : '');
+    sel.appendChild(o);
+  }
+  sel.disabled = false;
+  sel.value = inst._orb_app_current();
+  const slug = inst.UTF8ToString(inst._orb_theme_slug());
+  $('worn').textContent = slug ? 'wearing ' + slug : 'wearing Stock';
+  renderThemes(slug);
+}
+setInterval(() => {   // keep the picker on whatever the knob moved to
+  if (inst && document.activeElement !== $('apps')) $('apps').value = inst._orb_app_current();
+}, 500);
+
+// ---- input -----------------------------------------------------------------------------------
+const call = (f, ...a) => { if (inst) inst['_orb_' + f](...a); };
+
+function hold(btn, onDown, onUp) {
+  btn.addEventListener('pointerdown', (e) => { e.preventDefault(); btn.setPointerCapture(e.pointerId); btn.classList.add('held'); onDown(); });
+  const up = () => { if (btn.classList.contains('held')) { btn.classList.remove('held'); if (onUp) onUp(); } };
+  btn.addEventListener('pointerup', up); btn.addEventListener('pointercancel', up);
+}
+hold($('left'), () => call('turn', -1));
+hold($('right'), () => call('turn', +1));
+hold($('push'), () => call('button', 1), () => call('button', 0));
+hold($('rock'), () => call('rock'));
+$('restart').onclick = () => call('restart');
+$('stock').onclick = () => { cardOn = false; carried[SLUG_FILE] = new Uint8Array(0); boot(); };
+$('apps').onchange = (e) => call('select_app', +e.target.value);
+// Copied out before the input is cleared: a FileList is live, and clearing the input empties it
+// under the loader's first await.
+$('orbFile').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; loadOrbFiles(f); };
+$('themeDir').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; loadFolder(f); };
+
+const drop = $('drop');
+drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', (e) => {
+  e.preventDefault(); drop.classList.remove('over');
+  loadOrbFiles([...e.dataTransfer.files].filter((f) => f.name.toLowerCase().endsWith('.orb')));
+});
+
+const typing = (t) => t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA');
+document.addEventListener('keydown', (e) => {
+  if (typing(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+  switch (e.key) {
+    case 'ArrowRight': case 'ArrowUp':   call('turn', +1); break;
+    case 'ArrowLeft':  case 'ArrowDown': call('turn', -1); break;
+    case 'Enter': case ' ': if (!e.repeat) call('button', 1); break;
+    case 'r': case 'R': if (!e.repeat) call('rock'); break;
+    default: return;
+  }
+  e.preventDefault();
+});
+document.addEventListener('keyup', (e) => {
+  if (e.key === 'Enter' || e.key === ' ') { call('button', 0); e.preventDefault(); }
+});
+
+// The pointer as a finger on the glass, in the screen's own 466 px coordinates. The gesture
+// rules (tap, drag, swipe up from the bottom edge) are touch_input.cpp's, the device's own.
+const screenEl = $('screen');
+function toScreen(e) {
+  const r = screenEl.getBoundingClientRect();
+  return [Math.round((e.clientX - r.left) * SCREEN / r.width), Math.round((e.clientY - r.top) * SCREEN / r.height)];
+}
+let fingerDown = false;
+screenEl.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  screenEl.setPointerCapture(e.pointerId);
+  fingerDown = true;
+  call('pointer', 1, ...toScreen(e));
+});
+screenEl.addEventListener('pointermove', (e) => { if (fingerDown) call('pointer', 1, ...toScreen(e)); });
+const lift = (e) => { if (!fingerDown) return; fingerDown = false; call('pointer', 0, ...toScreen(e)); };
+screenEl.addEventListener('pointerup', lift);
+screenEl.addEventListener('pointercancel', lift);
+let wheel = 0;
+screenEl.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  wheel += e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY;
+  const steps = Math.trunc(wheel / 60);   // about one detent per mouse-wheel notch
+  if (steps) { wheel -= steps * 60; call('turn', steps); }
+}, { passive: false });
+
+if (typeof createOrb !== 'function') fail(new Error('orb.js did not load'));
+else boot();
+</script>
+</body>
+</html>

@@ -165,6 +165,12 @@ pio run                        # build
 pio run -t upload              # flash over USB-C
 pio device monitor -b 115200   # serial
 ```
+Browser simulator for theme work (emsdk in `~/emsdk`, objects cached in
+`~/.cache/orb-os-web/`, output in gitignored `build/web/`; see docs/ARCHITECTURE.md):
+```
+tools/build_web.sh
+python3 -m http.server 8765 --bind 127.0.0.1 --directory build/web   # loopback only
+```
 First make the Waveshare `01_HelloWorld` equivalent light up, then bring this scaffold's pins in line and build upward through the milestones.
 
 ## Roadmap (suggested milestones)
