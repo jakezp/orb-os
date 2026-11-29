@@ -1037,6 +1037,18 @@ void cmd_wake(const char *arg) {
         out_json_string(assistant::wakeWord()); out_str("}"); out_send();
         return;
     }
+    if (!strncmp(sub, "model ", 6)) {   // "wake model jarvis|dave": saved, then a restart
+        const int idx = !strcmp(sub + 6, "dave") ? 1 : !strcmp(sub + 6, "jarvis") ? 0 : -1;
+        if (idx < 0 || !assistant::setWakeModel(idx)) { reply_error("wake model jarvis|dave"); return; }
+        out_reset(); out_fmt("{\"ok\":true,\"model\":%d,\"restarting\":true}", idx); out_send();
+        Serial.flush(); delay(300); ESP.restart();
+        return;
+    }
+    if (!strcmp(sub, "dry on") || !strcmp(sub, "dry off")) {
+        assistant::setWakeDry(!strcmp(sub, "dry on"));
+        out_reset(); out_fmt("{\"ok\":true,\"dry\":%s}", assistant::wakeDry() ? "true" : "false"); out_send();
+        return;
+    }
     if (!strncmp(sub, "gain ", 5)) {
         assistant::setWakeGain(atoi(sub + 5));
         out_reset(); out_fmt("{\"ok\":true,\"gain\":%d}", assistant::wakeGain()); out_send();

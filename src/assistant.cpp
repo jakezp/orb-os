@@ -9,7 +9,8 @@
 #include "dave_link.h"
 #include "app_shell.h"
 #include "wake_word.h"
-#include "wake_model_hey_jarvis.h"   // stand-in until the "hey dave" model is trained
+#include "wake_model_hey_jarvis.h"   // the stock stand-in
+#include "wake_model_hey_dave.h"     // the owner's own "hey dave" (tools/gen_wake_model.py, hey_dave.json)
 #include "wake_test_clip.h"          // ?orb wake test
 
 #include <Preferences.h>
@@ -48,7 +49,16 @@ volatile uint32_t s_quietUntil = 0;     // no listening until then (the Orb's ow
 TaskHandle_t   s_wakeTask = nullptr;
 volatile bool  s_wakeTesting = false;   // the self-test owns the detector
 volatile int   s_wakeGain = 1;          // NVS "wgain": software gain on the wake word's audio only
-const wake_word::Model &WAKE_MODEL = wake_word::kHeyJarvis;
+// Which word wakes it, NVS "wmodel": 0 Hey Jarvis (the stock model), 1 Hey Dave (trained
+// 2026-11-29). Jarvis stays the default until Dave's has proved it does not fire on ordinary
+// speech: in its first test it woke on 7 of 8 sentences read by a Mac voice, and every false
+// wake sends what the room says next to Dave. Chosen at boot; `?orb wake model` saves and restarts.
+const wake_word::Model *const MODELS[] = { &wake_word::kHeyJarvis, &wake_word::kHeyDave };
+int s_modelIdx = 0;
+#define WAKE_MODEL (*MODELS[s_modelIdx])
+// Dry run, `?orb wake dry on`: detections are logged and counted but wake nothing, so a model
+// can be tried against real speech without opening the Assistant. Not saved.
+volatile bool s_wakeDry = false;
 Texts         *s_t = nullptr;            // PSRAM
 TaskHandle_t   s_task = nullptr;
 enum class Cmd : uint8_t { None, Listen, Ping };
@@ -452,8 +462,9 @@ void wake_task(void *) {
             for (int i = 0; i < n; ++i) { const int v = frame[i] * g; frame[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : (int16_t)v; }
         }
         if (wake_word::feed(frame, (size_t)n)) {
-            Serial.printf("[wake] \"%s\" (p=%.2f)\n", WAKE_MODEL.name, wake_word::stats().lastProbability);
-            s_woke = true;
+            Serial.printf("[wake] \"%s\" (p=%.2f)%s\n", WAKE_MODEL.name, wake_word::stats().lastProbability,
+                          s_wakeDry ? " dry run, ignored" : "");
+            if (!s_wakeDry) s_woke = true;
             s_quietUntil = millis() + 1500;    // one utterance, one question
         }
     }
@@ -462,7 +473,9 @@ void wake_task(void *) {
 }  // namespace
 
 void assistant::begin() {
-    { Preferences p; p.begin("capsuleradar", true); s_wakeOn = p.getBool("wake", true); s_wakeGain = p.getInt("wgain", 1); p.end(); }
+    { Preferences p; p.begin("capsuleradar", true); s_wakeOn = p.getBool("wake", true); s_wakeGain = p.getInt("wgain", 1);
+      s_modelIdx = p.getInt("wmodel", 0); p.end(); }
+    if (s_modelIdx < 0 || s_modelIdx >= (int)(sizeof(MODELS) / sizeof(MODELS[0]))) s_modelIdx = 0;
     if (!wake_word::begin(WAKE_MODEL)) { Serial.println("[wake] detector did not start; push or tap still works"); return; }
     audio_mic_enable(true);
     // Stack in PSRAM: internal RAM is what the WiFi and lwIP buffers live on, and this task
@@ -545,6 +558,15 @@ void assistant::setVoiceVolume(int pct, bool save) {
     s_voiceVol = pct < 5 ? 5 : pct > 100 ? 100 : pct;
     if (save) s_saveVol = true;       // loop() writes it in tick()
 }
+bool assistant::setWakeModel(int idx) {
+    if (idx < 0 || idx >= (int)(sizeof(MODELS) / sizeof(MODELS[0]))) return false;
+    Preferences p; p.begin("capsuleradar", false); p.putInt("wmodel", idx); p.end();   // loop() only
+    return true;
+}
+int  assistant::wakeModel() { return s_modelIdx; }
+void assistant::setWakeDry(bool on) { s_wakeDry = on; }
+bool assistant::wakeDry() { return s_wakeDry; }
+
 const char *assistant::wakeWord() {
     // "hey_jarvis" -> "Hey Jarvis"
     static char b[32];
@@ -650,6 +672,10 @@ namespace { int s_simVoice = 100; }
 int  assistant::voiceVolume() { return s_simVoice; }
 void assistant::setVoiceVolume(int pct, bool) { s_simVoice = pct < 5 ? 5 : pct > 100 ? 100 : pct; }
 const char *assistant::wakeWord() { return ""; }
+bool assistant::setWakeModel(int) { return false; }
+int  assistant::wakeModel() { return 0; }
+void assistant::setWakeDry(bool) {}
+bool assistant::wakeDry() { return false; }
 void assistant::open() { ++s_v; }
 void assistant::close() {}
 void assistant::press() {}

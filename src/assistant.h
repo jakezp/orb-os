@@ -31,7 +31,11 @@ namespace assistant {
     void tick();          // loop(): acts on a detection (switches app; core 1 only)
     void setWake(bool on);
     bool wakeOn();
-    const char *wakeWord();   // what to say, e.g. "Hey Jarvis"
+    const char *wakeWord();
+    bool setWakeModel(int idx);   // 0 Hey Jarvis, 1 Hey Dave; saved, takes effect after a restart
+    int  wakeModel();             // the one listening now
+    void setWakeDry(bool on);     // detections log only (not saved)
+    bool wakeDry();   // what to say, e.g. "Hey Jarvis"
     bool wakeAvailable();     // the detector is running (false: setWake has nothing to switch)
     // The spoken answers' own volume, 5..100 (NVS "avol"). The write to flash is deferred to
     // tick() in loop(), the same path a turn during an answer takes.
