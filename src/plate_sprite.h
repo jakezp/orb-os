@@ -23,6 +23,13 @@ namespace plate_sprite {
 struct Plate {
     const char   *asset;      // e.g. "weather_plate.png"
     const char   *tag;        // what its log lines say
+    // RGB565 + 8-bit alpha (3 bytes/px, LV_IMG_CF_TRUE_COLOR_ALPHA) instead of opaque
+    // RGB565: a glass layer, or a sprite sheet. The Pet is the first screen with no compiled
+    // fallback that needs either, and a second decoder for one flag would be a fourth copy.
+    bool          alpha = false;
+    // Refuse a picture that would decode to more than this many bytes (0 = no limit). For
+    // assets whose size is the theme's choice, so a 4000 px sheet cannot ask for 48 MB.
+    size_t        maxBytes = 0;
     uint8_t      *buf = nullptr;
     lv_img_dsc_t  dsc {};
     bool          tried = false;

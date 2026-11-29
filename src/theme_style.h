@@ -424,7 +424,19 @@ namespace theme_style {
 //      third of the hand's smoothness for as long as it runs. Holding on frame nought and
 //      playing now and then costs exactly nothing in between, because a still background is
 //      the case the cache was built for. Zion's design, 2026-09-28.
-constexpr int THEME_CAPS = 57;
+//  58  the Pet app as a themed screen (pet_style.json, docs/pet.md "Theming the Pet"): its
+//      own background colour and picture (pet_plate.png), glass (pet_overlay.png), the need
+//      bars' colours and geometry, six text slots with every control a text line has (words,
+//      size from the ladder, colour, opacity, glow, pill, curve, ALL CAPS, show, position,
+//      alignment) and a typeface each (font_pet_{title,sub,labels,action,pos,status}.bin),
+//      margins, and its creatures as artwork: a sprite sheet per line (pet_ember.png,
+//      pet_moss.png, pet_tide.png), the egg (pet_egg.png) and two props (pet_poop.png,
+//      pet_heart.png), each falling back on its own to the compiled pixel art. Until this
+//      level the Pet drew on black in stock Montserrat whatever the theme said. An Orb below
+//      this level ignores the file and every one of those assets and keeps that stock look,
+//      so Studio should warn rather than refuse: nothing is drawn wrong, it is just not
+//      dressed.
+constexpr int THEME_CAPS = 58;
 
 // The most extra background frames a theme may name. Not a storage limit, which Studio
 // enforces in bytes because only Studio knows the resolution: this is the ceiling on how
@@ -1489,7 +1501,88 @@ struct Intel {
     float    ageArcDeg    = 180.0f; // clock angle the text is centred on; 180 = six o'clock
 };
 
-// Reads /themes/<slug>/{clock,radar,settings,menu,intel}_style.json (theme_select::activeSlug())
+// ---- the Pet app (pet_view.cpp), THEME_CAPS 58 ----------------------------------------
+//
+// One line of the Pet's text. Every control a text line has anywhere else on the device,
+// in one struct, so the six lines cannot drift apart. The defaults here are NOT what the
+// screen draws: each slot is seeded in seed_defaults() with the exact place, size and ink
+// the Pet drew before it could be themed, so an Orb whose theme has no pet_style.json looks
+// exactly as it did.
+//
+// x/y are screen px. y is the TOP of the line (the Ticker's convention), x is where the
+// line is anchored, read with `align` (0 starts at x, 1 is centred on x, 2 ends at x).
+// When `curved`, x/y stop being read and the line is laid along an arc of curveR px about
+// the dial centre, centred on the clock angle arcDeg (0 = twelve o'clock).
+struct PetText {
+    bool     upper  = false;      // ALL CAPS, THEME_CAPS 53
+    bool     show   = true;
+    int      x      = 233;
+    int      y      = 233;
+    int      align  = 1;          // 0 left, 1 centre, 2 right
+    int      size   = 16;         // a rung of the compiled ladder (font_ladder.h); ignored
+                                  // when the theme ships this slot's font_pet_*.bin
+    uint32_t color  = 0xEDEFF2;
+    int      opa    = 255;        // 0..255
+    int      glow   = 0;          // px of halo, 0 = none, clamped to [0, 20]
+    uint32_t glowColor = 0xFFFFFF;
+    // The words. Tokens are listed in pet_view.cpp beside the table that fills them; the
+    // default for each slot is the whole of what the screen always wrote there.
+    char     fmt[48] = "";
+    // The plate behind the words, THEME_CAPS 33. bgOpa 0 draws none.
+    uint32_t bg     = 0x000000;
+    int      bgOpa  = 0;
+    int      radius = 4;
+    bool     curved = false;
+    int      curveR = 180;        // px from the centre, clamped [40, 233]
+    float    arcDeg = 0.0f;
+};
+
+// The Pet's six text slots, in this order everywhere: here, in pet_style.json's "text"
+// object, and in theme_font's font_pet_*.bin slots.
+enum PetSlot : uint8_t { PET_TITLE = 0, PET_SUB, PET_LABELS, PET_ACTION, PET_POS, PET_STATUS,
+                         PET_SLOTS };
+
+struct Pet {
+    // Whether the active theme has a pet_style.json at all. A Pet with no file, no plate, no
+    // glass and no face is the stock screen, laid out exactly as it was before it could be
+    // themed; anything a theme says turns on fitting every line inside the glass.
+    bool     fromTheme   = false;
+    uint32_t bg          = 0x000000;   // behind everything when there is no pet_plate.png
+    // The stage: the 300x170 picture the creature lives in, centred across the dial.
+    int      stageY      = 88;         // top of the stage, screen px
+    int      floorY      = 4;          // px from the stage's bottom edge to where feet stand
+    // A theme's sprite sheets: each cell is spriteCell px square, drawn whole-pixel at
+    // spriteScale (0 = as large as fits 144 px, the size the compiled art draws at). See
+    // docs/pet.md for the sheet layouts.
+    int      spriteCell  = 16;
+    int      spriteScale = 0;
+    // The four need bars, two rows of two, and their labels (the PET_LABELS slot, whose x/y
+    // are not read: each label sits to the left of its own bar).
+    bool     barsShow    = true;
+    int      barsY       = 270;        // top of the first row, screen px
+    int      barRowGap   = 30;         // first row to second, px
+    int      barColGap   = 160;        // centre of the left pair to centre of the right, px
+    int      barW        = 80;
+    int      barH        = 10;
+    int      barRadius   = 5;
+    uint32_t barTrack    = 0x2A2E34;
+    uint32_t barHigh     = 0x58B868;   // a need at 50 or more
+    uint32_t barMid      = 0xE8A23C;   // 25..49
+    uint32_t barLow      = 0xE8503A;   // under 25
+    char     needNames[4][16] = { "Food", "Joy", "Energy", "Clean" };
+    // The berry's colour dot above the action. The three colours are the game's (the words
+    // say "the red berry"), so a theme may move or hide the dot and not repaint it.
+    bool     dotShow     = true;
+    int      dotY        = 324;
+    // Margins, px in from each edge of the dial. 0 means "work it out" from the round glass
+    // (glass_text.h) and each line's own place; a stated value wins over that. Left/right
+    // bound how wide any line may run, top/bottom bound where any line may sit.
+    int      marginLeft = 0, marginRight = 0, marginTop = 0, marginBottom = 0;
+    PetText  text[PET_SLOTS];
+};
+
+// Reads /themes/<slug>/{clock,radar,settings,menu,intel,weather,ticker,splash,pet}_style.json
+// (theme_select::activeSlug())
 // and populates the runtime structs below, field by field — any file that's missing, or
 // any field a file doesn't set, keeps the CUSTOM_* compile-time default (so a theme
 // exported before this module existed, or a stock/no-design build, behaves exactly as
@@ -1505,6 +1598,7 @@ const Ticker    &ticker();
 const Menu      &menu();
 const Settings  &settings();
 const Intel     &intel();
+const Pet       &pet();       // from /themes/<slug>/pet_style.json, THEME_CAPS 58
 const Splash    &splash();
 const Apps      &apps();      // from /themes/<slug>/theme.json
 const Names     &names();     // display labels; see the Names comment on why these are not ids

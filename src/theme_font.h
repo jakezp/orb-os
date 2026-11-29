@@ -91,6 +91,10 @@ const lv_font_t *wind_ask();
 const lv_font_t *wind_turns();
 bool wind_has_font(int slot);   // 0 title, 1 ask, 2 turns
 int loaded_count();
+// The Pet's six text slots, THEME_CAPS 58, in theme_style::PetSlot order (title, sub,
+// labels, action, pos, status). Returns the theme's face, or nullptr when it shipped none:
+// the caller then draws the slot's ladder size, which is the size control working.
+const lv_font_t *pet_font(int slot);
 // One slot's state, for the ?orb fonts report: whether this theme declares the file, and
 // whether it is the face actually drawing (loaded from the bake) or the compiled fallback.
 bool slot_loaded(size_t i);

@@ -80,7 +80,11 @@ enum Slot { S_CLOCK1, S_CLOCK2, S_MENU_CUR, S_MENU_PREV, S_MENU_NEXT, S_SETTINGS
             // slotted beside S_RADAR4 because the order is the accessor order and the file
             // list below is positional: inserting in the middle would silently hand every
             // later slot the wrong face.
-            S_RADAR_LOC, S_COUNT };
+            S_RADAR_LOC,
+            // The Pet's six, THEME_CAPS 58, appended for the same reason: in
+            // theme_style::PetSlot order (title, sub, labels, action, pos, status).
+            S_PET_TITLE, S_PET_SUB, S_PET_LABELS, S_PET_ACTION, S_PET_POS, S_PET_STATUS,
+            S_COUNT };
 
 // Asset names Launch Kit ships. Kept here rather than derived, so the contract between
 // the two programs is one readable list instead of a naming convention nobody can see.
@@ -105,6 +109,10 @@ const char *SLOT_FILE[S_COUNT] = {
     // The location line's own face, THEME_CAPS 54, so it is a text box like any other
     // rather than one that borrows a readout's typeface.
     "font_radar_loc.bin",
+    // The Pet's, THEME_CAPS 58. Compiled fallback is the Montserrat size its slot asks for,
+    // chosen by pet_view rather than here, so the size control works when no face ships.
+    "font_pet_title.bin", "font_pet_sub.bin", "font_pet_labels.bin",
+    "font_pet_action.bin", "font_pet_pos.bin", "font_pet_status.bin",
 };
 
 const lv_font_t *s_font[S_COUNT] = { nullptr };
@@ -299,5 +307,12 @@ bool weather_has_font(int slot) {
     return s_font[S_WX1 + slot] != nullptr;
 }
 int loaded_count() { return s_loaded; }
+
+// The Pet's faces, or nullptr when the theme shipped none for that slot: pet_view then uses
+// the ladder size the slot asks for. A loaded face is baked at one size and ignores it.
+const lv_font_t *pet_font(int slot) {
+    if (slot < 0 || slot >= S_COUNT - S_PET_TITLE) return nullptr;
+    return s_font[S_PET_TITLE + slot];
+}
 
 } // namespace theme_font

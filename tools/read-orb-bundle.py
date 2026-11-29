@@ -65,7 +65,7 @@ def main():
             for a in missing:
                 print(f"    {a}")
 
-    for want in ("weather_plate.png", "ticker_plate.png", "intel_plate.png"):
+    for want in ("weather_plate.png", "ticker_plate.png", "intel_plate.png", "pet_plate.png", "pet_overlay.png"):
         print(f"  {want:<20} {'present' if want in names else 'ABSENT'}")
     print()
 
