@@ -463,6 +463,12 @@ void assistant::setWakeGain(int g) {
 int assistant::wakeGain() { return s_wakeGain; }
 
 bool assistant::wakeOn() { return s_wakeOn && wake_word::active(); }
+bool assistant::wakeAvailable() { return wake_word::active(); }
+int  assistant::voiceVolume() { return s_voiceVol; }
+void assistant::setVoiceVolume(int pct, bool save) {
+    s_voiceVol = pct < 5 ? 5 : pct > 100 ? 100 : pct;
+    if (save) s_saveVol = true;       // loop() writes it in tick()
+}
 const char *assistant::wakeWord() {
     // "hey_jarvis" -> "Hey Jarvis"
     static char b[32];
@@ -557,6 +563,10 @@ void assistant::tick() {}
 void assistant::setWake(bool) {}
 
 bool assistant::wakeOn() { return false; }
+bool assistant::wakeAvailable() { return false; }
+namespace { int s_simVoice = 100; }
+int  assistant::voiceVolume() { return s_simVoice; }
+void assistant::setVoiceVolume(int pct, bool) { s_simVoice = pct < 5 ? 5 : pct > 100 ? 100 : pct; }
 const char *assistant::wakeWord() { return ""; }
 void assistant::open() { ++s_v; }
 void assistant::close() {}

@@ -52,6 +52,11 @@ namespace settingsview {
     void openLocationPage();
     const char *locCityText();
 
+    // The shared list page (Radar, WiFi, Remembered, Assistant), for the self-test: row i's
+    // text and the note line under the title, as drawn. nullptr when that page is not up.
+    const char *listRowText(int i);
+    const char *listNoteText();
+
     // How to reach the web config page (IP / hostname / setup AP). Shown on the About
     // page alongside the firmware version. Both moved here from the old touch-only
     // Stats screen. Safe to call every loop: it only redraws while About is open.

@@ -78,6 +78,37 @@ extern void host_wx_units_set(int mode);
 // that button's callback did.
 extern float host_get_range_km();
 extern void  host_set_range_km(float km);
+// Settings > Radar. The same apply-and-save functions the web page's /sweep, /trail, /altmin,
+// /milonly, /bigtext, /maxac, /airports, /ground, /rotate and /alerts handlers call, so the
+// knob and the browser cannot disagree about what a setting does (main.cpp).
+extern bool  host_radar_sweep();       extern void host_radar_set_sweep(bool on, bool save);
+extern int   host_radar_trail();       extern void host_radar_set_trail(int len, bool save);
+extern int   host_radar_min_alt();     extern void host_radar_set_min_alt(int ft, bool save);
+extern bool  host_radar_mil_only();    extern void host_radar_set_mil_only(bool on, bool save);
+extern bool  host_radar_big_text();    extern void host_radar_set_big_text(bool on, uint32_t delayMs);  // saves + reboots
+extern int   host_radar_max_ac();      extern void host_radar_set_max_ac(int n, bool save);
+extern bool  host_radar_airports();    extern void host_radar_set_airports(bool on, bool save);
+extern bool  host_radar_hide_ground(); extern void host_radar_set_hide_ground(bool on, bool save);
+extern int   host_radar_rotation();    extern void host_radar_set_rotation(int deg, bool save);
+extern int   host_alert_mode();        extern void host_alert_set_mode(int mode, bool save);
+extern float host_alert_prox_km();     extern void host_alert_set_prox_km(float km, bool save);
+extern int   host_units();             // 0 nm, 1 km, 2 mi: the unit proximity steps are offered in
+// Settings > WiFi > Remembered. Names only; a password never reaches this file.
+extern int   host_wifi_known_names(char out[][33], int maxN);
+extern int   host_wifi_known_forget(const char *ssid);   // 0 forgotten, 1 unknown, 2 the current one
+extern bool  host_wifi_current_ssid(char *out, size_t n);
+// Settings > Assistant (assistant.h, dave_link.h on the device; stubs in the simulator).
+extern int   host_assist_wake();       // 0 off, 1 on, 2 detector not running
+extern void  host_assist_set_wake(bool on);
+extern const char *host_assist_wake_word();
+extern int   host_assist_voice_vol();
+extern void  host_assist_set_voice_vol(int v, bool save);
+extern int   host_dave_state();        // dave_link::State: 0 unpaired 1 finding 2 waiting 3 paired 4 failed
+extern bool  host_dave_paired();
+extern const char *host_dave_error();
+extern const char *host_dave_host();
+extern bool  host_dave_pair();
+extern void  host_dave_forget();
 
 namespace {
     // MODE_LOCATION is a 4-item menu (current / search / recent / back); MODE_RECENT is
@@ -85,15 +116,22 @@ namespace {
     enum Mode { MODE_MENU, MODE_DISPLAY, MODE_BRIGHT, MODE_LOCATION, MODE_RECENT, MODE_SEARCH, MODE_SOUND, MODE_VOLUME, MODE_ABOUT,
                 MODE_WIFI_LIST, MODE_WIFI_PASSWORD, MODE_WIFI_STATUS, MODE_RESET_CONFIRM, MODE_UNITS, MODE_CHIME_SELECT,
                 MODE_THEME_SELECT, MODE_THEME_NOTICE, MODE_DESIGN_SELECT, MODE_DESIGN_NOTICE, MODE_RANGE,
-                MODE_FIRSTBOOT, MODE_FIRSTBOOT_PHONE, MODE_NO_SDCARD };
+                MODE_FIRSTBOOT, MODE_FIRSTBOOT_PHONE, MODE_NO_SDCARD,
+                // The four that share ONE page (s_xPage), see "shared list page" below.
+                MODE_RADAR, MODE_WIFI_MENU, MODE_WIFI_KNOWN, MODE_ASSIST };
 
     // --- main settings menu ---
     // ITEM_RANGE was added when touch (and with it the on-screen zoom button) was
     // removed. Inserting mid-list shifts the numeric meaning of a theme's saved
     // "default selection", so an older theme may now open Settings on a neighbouring
     // item. Cosmetic only, and DEFAULT_SEL below still clamps anything out of range.
-    enum { ITEM_DISPLAY = 0, ITEM_LOCATION, ITEM_SOUND, ITEM_UNITS, ITEM_RANGE, ITEM_WIFI, ITEM_DESIGN, ITEM_ABOUT, ITEM_RESET, ITEM_BACK, ITEM_COUNT };
-    const char *ITEM_LABELS[ITEM_COUNT] = { "Display", "Location", "Sound", "Units", "Range", "WiFi", "Theme", "About", "Reset", "Back" };
+    // ITEM_RADAR and ITEM_ASSIST (2026-11-29) did the same again, for the same reason: every
+    // setting the web page offers is now reachable on the Orb itself. Back stays last; the
+    // simulator self-test counts from it.
+    enum { ITEM_DISPLAY = 0, ITEM_LOCATION, ITEM_SOUND, ITEM_UNITS, ITEM_RANGE, ITEM_RADAR, ITEM_WIFI, ITEM_ASSIST,
+           ITEM_DESIGN, ITEM_ABOUT, ITEM_RESET, ITEM_BACK, ITEM_COUNT };
+    const char *ITEM_LABELS[ITEM_COUNT] = { "Display", "Location", "Sound", "Units", "Range", "Radar", "WiFi", "Assistant",
+                                            "Theme", "About", "Reset", "Back" };
     // A Launch Kit push's "Default selection" (was editor-preview-only; now baked
     // in) — which item the main menu opens on, both at first boot and every time
     // the app switcher hands control back to Settings. Out-of-range (a stale
@@ -206,10 +244,37 @@ namespace {
     // Which level the one slider page is adjusting. Three sliders that look identical and
     // behave identically do not want three pages: the page is the control, and this is what
     // it is pointed at.
-    enum VolTarget { VOL_MASTER = 0, VOL_TICK, VOL_CHIME };
+    enum VolTarget { VOL_MASTER = 0, VOL_TICK, VOL_CHIME, VOL_VOICE };
     int s_volTarget = VOL_MASTER;
 
     constexpr int VOL_STEP = 10;
+
+    // --- shared list page: Radar, WiFi menu, Remembered networks, Assistant ---
+    //
+    // ONE page and one set of labels for four menus, because internal RAM is the scarce thing
+    // here and every LVGL label costs some of it for as long as Settings is built. Each menu
+    // is a mode; show_page() shows s_xPage for any of them and refresh_x() fills the rows the
+    // mode has, through the same wheel_layout() every other list uses. X_MAX is the longest
+    // of them (Radar).
+    enum { R_SWEEP = 0, R_TRAIL, R_AIRPORTS, R_MAXAC, R_MINALT, R_GROUND, R_MIL, R_ALERT, R_PROX,
+           R_ROTATE, R_BIG, R_BACK, R_COUNT };
+    enum { WM_JOIN = 0, WM_KNOWN, WM_BACK, WM_COUNT };
+    enum { A_WAKE = 0, A_VOICE, A_DAVE, A_PAIR, A_FORGET, A_BACK, A_COUNT };
+    constexpr int X_MAX = R_COUNT;
+    static_assert(WM_COUNT <= X_MAX && A_COUNT <= X_MAX && WIFI_KNOWN_MAX + 1 <= X_MAX, "the shared page is too short");
+    int  s_xSel = 0;
+    // A row that asks before it acts (forget a network, forget Dave, large text's restart):
+    // the first push arms it and says what the second will do, a turn disarms it.
+    int  s_xArm = -1;
+    char s_xMsg[72] = "";      // one transient line under the title; cleared on a turn
+    char s_xDflt[64] = "";     // the page's own line there when there is no message
+    char s_knownNames[WIFI_KNOWN_MAX][33];
+    int  s_knownCount = 0;
+    int  s_daveSeen = -1;      // the Dave state last drawn, so wifi_tick redraws on a change
+    const int MAXAC_STEPS[]  = { 4, 6, 8, 10, 12 };           // the web page's options
+    const int MINALT_STEPS[] = { 0, 5000, 10000, 20000, 33000 };
+    const int PROX_STEPS[]   = { 0, 2, 5, 10, 25 };           // in the user's distance unit, 0 = off
+    const int ROT_STEPS[]    = { 0, 90, 180, 270 };
 
     // --- chime picker (Sound > Chime sound) ---
     // Only "Westminster" exists today, but the list is sized for future named chimes
@@ -380,6 +445,12 @@ namespace {
     lv_obj_t *s_designHl   = nullptr;
     lv_obj_t *s_designItems[theme_select::MAX_THEMES + 1] = { nullptr };   // installed themes + Back
     lv_obj_t *s_designNoticePage = nullptr;   // "restarting..." heads-up, shown right before the reboot
+    lv_obj_t *s_xPage  = nullptr;   // the shared list page (Radar / WiFi / Remembered / Assistant)
+    lv_obj_t *s_xTitle = nullptr;
+    lv_obj_t *s_xNote  = nullptr;
+    lv_obj_t *s_xHint  = nullptr;
+    lv_obj_t *s_xHl    = nullptr;
+    lv_obj_t *s_xItems[X_MAX] = { nullptr };
     lv_obj_t *s_volPage = nullptr;   // volume adjuster
     lv_obj_t *s_volTitle = nullptr;  // retitled per target: Volume / Tick level / Chime level
     lv_obj_t *s_volFill = nullptr;
@@ -453,8 +524,11 @@ namespace {
     bool s_systemChrome = false;
     bool s_systemChromeFwd() { return s_systemChrome; }
     bool mode_is_system_chrome(Mode m) {
+        // The WiFi menu and its Remembered list lead to the network list, so they are on the
+        // way back to a network and get the same stock look.
         return m == MODE_NO_SDCARD  || m == MODE_FIRSTBOOT      || m == MODE_FIRSTBOOT_PHONE
-            || m == MODE_WIFI_LIST  || m == MODE_WIFI_PASSWORD  || m == MODE_WIFI_STATUS;
+            || m == MODE_WIFI_LIST  || m == MODE_WIFI_PASSWORD  || m == MODE_WIFI_STATUS
+            || m == MODE_WIFI_MENU  || m == MODE_WIFI_KNOWN;
     }
 
     // Pages that paint their OWN full-screen picture, so the Settings plate and glass must
@@ -843,6 +917,162 @@ namespace {
         wheel_layout(s_rangeItems, RNG_COUNT, s_rangeSel, s_rangeHl);
     }
 
+    // ---- the shared list page ----
+    int x_count() {
+        switch (s_mode) {
+        case MODE_RADAR:      return R_COUNT;
+        case MODE_WIFI_MENU:  return WM_COUNT;
+        case MODE_WIFI_KNOWN: return s_knownCount + 1;   // names + Back
+        case MODE_ASSIST:     return A_COUNT;
+        default:              return 0;
+        }
+    }
+    // Index of the step nearest `v`, so a value set from the web that is not one of these
+    // steps still lands somewhere sensible, as the Range cycle does.
+    int nearest_step(const int *steps, int n, float v) {
+        int best = 0; float bd = 1e30f;
+        for (int i = 0; i < n; ++i) { const float d = fabsf(v - (float)steps[i]); if (d < bd) { bd = d; best = i; } }
+        return best;
+    }
+    float prox_unit_factor() {   // km -> the user's unit, as the web page converts
+        const int u = host_units();
+        return u == 0 ? 0.539957f : (u == 2 ? 0.621371f : 1.0f);
+    }
+    const char *prox_unit_name() { const int u = host_units(); return u == 0 ? "nm" : (u == 2 ? "mi" : "km"); }
+    int prox_index() {
+        const float km = host_alert_prox_km();
+        if (km <= 0.0f) return 0;
+        return nearest_step(PROX_STEPS, 5, km * prox_unit_factor());
+    }
+    const char *dave_line() {
+        static const char *N[] = { "not paired", "looking...", "check the code", "paired", "failed" };
+        const int st = host_dave_state();
+        return (st >= 0 && st < 5) ? N[st] : "?";
+    }
+    void load_known() {
+        s_knownCount = host_wifi_known_names(s_knownNames, WIFI_KNOWN_MAX);
+        if (s_knownCount < 0) s_knownCount = 0;
+        if (s_knownCount > WIFI_KNOWN_MAX) s_knownCount = WIFI_KNOWN_MAX;
+    }
+
+    // The note line: a fixed box at 124 px above centre, where the glass is ~394 px wide.
+    // Cut to fit with "...", never wrapped into the wheel below it. No copy is kept on the
+    // label (fit_label does that): every caller passes the full text again.
+    constexpr int X_NOTE_W = 340;
+    void set_note(const char *text) {
+        const lv_font_t *f = &lv_font_montserrat_14;
+        char buf[76];
+        snprintf(buf, sizeof(buf), "%s", text ? text : "");
+        size_t keep = strlen(buf);
+        lv_point_t sz;
+        lv_txt_get_size(&sz, buf, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        while (sz.x > X_NOTE_W && keep > 1) {
+            --keep;
+            while (keep > 1 && buf[keep - 1] == ' ') --keep;
+            memcpy(buf + keep, "...", 4);
+            lv_txt_get_size(&sz, buf, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        }
+        lv_label_set_text(s_xNote, buf);
+    }
+
+    void refresh_x() {
+        char b[64];
+        const int n = x_count();
+        const char *title = "";
+        const char *hint  = "turn to choose, push to change";
+        const char *note  = "";
+        if (s_mode == MODE_RADAR) {
+            title = "Radar";
+            static const char *TRAIL[] = { "Off", "Short", "Medium", "Long" };
+            static const char *ALERT[] = { "Off", "Emergencies", "New + emergencies" };
+            const int tl = host_radar_trail();
+            const int am = host_alert_mode();
+            snprintf(b, sizeof(b), "Sweep   %s", host_radar_sweep() ? "On" : "Off");
+            lv_label_set_text(s_xItems[R_SWEEP], b);
+            snprintf(b, sizeof(b), "Trails   %s", TRAIL[tl < 0 ? 0 : tl > 3 ? 3 : tl]);
+            lv_label_set_text(s_xItems[R_TRAIL], b);
+            snprintf(b, sizeof(b), "Airports   %s", host_radar_airports() ? "On" : "Off");
+            lv_label_set_text(s_xItems[R_AIRPORTS], b);
+            snprintf(b, sizeof(b), "Max aircraft   %d", host_radar_max_ac());
+            lv_label_set_text(s_xItems[R_MAXAC], b);
+            const int ma = host_radar_min_alt();
+            if (ma <= 0) snprintf(b, sizeof(b), "Min altitude   Off");
+            else         snprintf(b, sizeof(b), "Min altitude   %d,%03d ft", ma / 1000, ma % 1000);
+            lv_label_set_text(s_xItems[R_MINALT], b);
+            snprintf(b, sizeof(b), "Ground traffic   %s", host_radar_hide_ground() ? "Hidden" : "Shown");
+            lv_label_set_text(s_xItems[R_GROUND], b);
+            snprintf(b, sizeof(b), "Military only   %s", host_radar_mil_only() ? "On" : "Off");
+            lv_label_set_text(s_xItems[R_MIL], b);
+            snprintf(b, sizeof(b), "Alerts   %s", ALERT[am < 0 ? 0 : am > 2 ? 2 : am]);
+            lv_label_set_text(s_xItems[R_ALERT], b);
+            const int pi = prox_index();
+            if (pi == 0) snprintf(b, sizeof(b), "Proximity   Off");
+            else         snprintf(b, sizeof(b), "Proximity   %d %s", PROX_STEPS[pi], prox_unit_name());
+            lv_label_set_text(s_xItems[R_PROX], b);
+            snprintf(b, sizeof(b), "Rotation   %d deg", host_radar_rotation());
+            lv_label_set_text(s_xItems[R_ROTATE], b);
+            if (s_xArm == R_BIG) snprintf(b, sizeof(b), "Push again to restart");
+            else snprintf(b, sizeof(b), "Large text   %s", host_radar_big_text() ? "On" : "Off");
+            lv_label_set_text(s_xItems[R_BIG], b);
+            lv_label_set_text(s_xItems[R_BACK], "Back");
+            if (s_xArm == R_BIG) note = "large text needs a restart";
+        } else if (s_mode == MODE_WIFI_MENU) {
+            title = "WiFi";
+            hint  = "turn to choose, push to select";
+            lv_label_set_text(s_xItems[WM_JOIN], "Join a network");
+            lv_label_set_text(s_xItems[WM_KNOWN], "Remembered");
+            lv_label_set_text(s_xItems[WM_BACK], "Back");
+            char cur[33];
+            if (host_wifi_current_ssid(cur, sizeof(cur))) snprintf(s_xDflt, sizeof(s_xDflt), "on %s", cur);
+            else                                          snprintf(s_xDflt, sizeof(s_xDflt), "not connected");
+            note = s_xDflt;
+        } else if (s_mode == MODE_WIFI_KNOWN) {
+            title = "Remembered";
+            hint  = "push a network to forget it";
+            char cur[33];
+            const bool on = host_wifi_current_ssid(cur, sizeof(cur));
+            for (int i = 0; i < s_knownCount; ++i) {
+                const bool isCur = on && strcmp(cur, s_knownNames[i]) == 0;
+                if (s_xArm == i) snprintf(b, sizeof(b), "Forget %.32s?", s_knownNames[i]);
+                else if (isCur)  snprintf(b, sizeof(b), "%.32s  (on now)", s_knownNames[i]);
+                else             snprintf(b, sizeof(b), "%.32s", s_knownNames[i]);
+                lv_label_set_text(s_xItems[i], b);
+            }
+            lv_label_set_text(s_xItems[s_knownCount], "Back");
+            if (s_xArm >= 0) note = "push again to forget, turn to keep";
+            else if (s_knownCount == 0) note = "none yet: join one first";
+        } else if (s_mode == MODE_ASSIST) {
+            title = "Assistant";
+            const int w = host_assist_wake();
+            if (w == 2) snprintf(b, sizeof(b), "Wake word   n/a");
+            else        snprintf(b, sizeof(b), "\"%s\"   %s", host_assist_wake_word(), w ? "On" : "Off");
+            lv_label_set_text(s_xItems[A_WAKE], b);
+            snprintf(b, sizeof(b), "Voice level   %d%%", host_assist_voice_vol());
+            lv_label_set_text(s_xItems[A_VOICE], b);
+            snprintf(b, sizeof(b), "Dave   %s", dave_line());
+            lv_label_set_text(s_xItems[A_DAVE], b);
+            lv_label_set_text(s_xItems[A_PAIR], host_dave_paired() ? "Pair Dave again" : "Pair with Dave");
+            lv_label_set_text(s_xItems[A_FORGET], s_xArm == A_FORGET ? "Push again to forget" : "Forget Dave");
+            lv_label_set_text(s_xItems[A_BACK], "Back");
+            // Where Dave is, or why it is not there: the second half of the status row.
+            const int st = host_dave_state();
+            if (st == 4)                           snprintf(s_xDflt, sizeof(s_xDflt), "%s", host_dave_error());
+            else if (st == 2)                      snprintf(s_xDflt, sizeof(s_xDflt), "approve in Dave on the Mac");
+            else if (host_dave_host()[0])          snprintf(s_xDflt, sizeof(s_xDflt), "at %s", host_dave_host());
+            else                                   s_xDflt[0] = 0;
+            note = s_xDflt;
+            if (s_xArm == A_FORGET) note = "push again to forget, turn to keep";
+            s_daveSeen = st;
+        }
+        for (int i = n; i < X_MAX; ++i) lv_label_set_text(s_xItems[i], "");
+        lv_label_set_text(s_xTitle, title);
+        lv_label_set_text(s_xHint, hint);
+        set_note(s_xMsg[0] ? s_xMsg : note);
+        if (s_xSel >= n) s_xSel = n - 1;
+        if (s_xSel < 0) s_xSel = 0;
+        wheel_layout(s_xItems, n, s_xSel, s_xHl);
+    }
+
     void refresh_vol() {
         lv_obj_set_width(s_volFill, (lv_coord_t)(4 + s_vol * (236 - 4) / 100));
         char buf[8];
@@ -850,7 +1080,8 @@ namespace {
         else            snprintf(buf, sizeof(buf), "%d%%", s_vol);
         lv_label_set_text(s_volPct, buf);
         if (s_volTitle) lv_label_set_text(s_volTitle,
-            s_volTarget == VOL_TICK ? "Tick level" : s_volTarget == VOL_CHIME ? "Chime level" : "Volume");
+            s_volTarget == VOL_TICK ? "Tick level" : s_volTarget == VOL_CHIME ? "Chime level"
+          : s_volTarget == VOL_VOICE ? "Voice level" : "Volume");
     }
 
     void refresh_locmenu() {
@@ -1046,7 +1277,18 @@ namespace {
         lv_obj_add_flag(s_themeNoticePage, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_designPage, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_designNoticePage, LV_OBJ_FLAG_HIDDEN);
-        if (m == MODE_MENU)          { lv_obj_clear_flag(s_menu, LV_OBJ_FLAG_HIDDEN);    refresh_menu(); }
+        lv_obj_add_flag(s_xPage, LV_OBJ_FLAG_HIDDEN);
+        if (m == MODE_RADAR || m == MODE_WIFI_MENU || m == MODE_WIFI_KNOWN || m == MODE_ASSIST) {
+            // One page, two looks: the WiFi pair are setup chrome (opaque black, stock pill),
+            // Radar and Assistant are themed like Display. Restyled on every show because the
+            // pill was built under whichever chrome was current at init.
+            lv_obj_set_style_bg_color(s_xPage, lv_color_black(), 0);
+            lv_obj_set_style_bg_opa(s_xPage, s_systemChrome ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            style_highlight(s_xHl);
+            lv_obj_clear_flag(s_xPage, LV_OBJ_FLAG_HIDDEN);
+            refresh_x();
+        }
+        else if (m == MODE_MENU)          { lv_obj_clear_flag(s_menu, LV_OBJ_FLAG_HIDDEN);    refresh_menu(); }
         else if (m == MODE_DISPLAY)  { lv_obj_clear_flag(s_dspPage, LV_OBJ_FLAG_HIDDEN); refresh_display(); }
         else if (m == MODE_BRIGHT)   { lv_obj_clear_flag(s_bright, LV_OBJ_FLAG_HIDDEN);  refresh_bright(); }
         else if (m == MODE_LOCATION) { lv_obj_clear_flag(s_lmPage, LV_OBJ_FLAG_HIDDEN);  refresh_locmenu(); }
@@ -1235,6 +1477,10 @@ namespace {
     }
 
     void wifi_tick(lv_timer_t * /*t*/) {
+        if (s_mode == MODE_ASSIST) {           // pairing moves on by itself; follow it
+            if (host_dave_state() != s_daveSeen) refresh_x();
+            return;
+        }
         if (s_mode == MODE_WIFI_LIST && s_wifiScanning) {
             const int n = host_wifi_scan_result(s_wifiNames, s_wifiRssi, s_wifiOpen, WIFI_MAX);
             if (n == -1) return;                        // scan still running
@@ -1358,15 +1604,27 @@ void settingsview::onTurn(int delta) {
         if (s_rangeSel < 0) s_rangeSel = 0;
         if (s_rangeSel >= RNG_COUNT) s_rangeSel = RNG_COUNT - 1;
         refresh_range();
+    } else if (s_mode == MODE_RADAR || s_mode == MODE_WIFI_MENU || s_mode == MODE_WIFI_KNOWN || s_mode == MODE_ASSIST) {
+        const int total = x_count();
+        s_xSel += step;
+        if (s_xSel < 0) s_xSel = 0;
+        if (s_xSel >= total) s_xSel = total - 1;
+        s_xArm = -1;          // a turn is "no": whatever was armed is left alone
+        s_xMsg[0] = 0;
+        refresh_x();
     } else if (s_mode == MODE_VOLUME) {
         s_vol += delta * VOL_STEP;
-        if (s_vol < 0) s_vol = 0;
+        // The voice never goes fully silent: a question answered in silence looks broken.
+        // Same floor assistant.cpp applies when the knob turns during an answer.
+        const int volMin = (s_volTarget == VOL_VOICE) ? 5 : 0;
+        if (s_vol < volMin) s_vol = volMin;
         if (s_vol > 100) s_vol = 100;
         // Live, so the number on screen and the thing in the room agree while turning. Not
         // saved until Back, which is what makes turning it all the way down and back up again
         // cost nothing.
         if (s_volTarget == VOL_TICK)       host_set_tick_volume(s_vol, false);
         else if (s_volTarget == VOL_CHIME) host_set_chime_volume(s_vol, false);
+        else if (s_volTarget == VOL_VOICE) host_assist_set_voice_vol(s_vol, false);
         else                               host_set_volume(s_vol, false);
         refresh_vol();
     } else if (s_mode == MODE_WIFI_LIST) {
@@ -1494,7 +1752,11 @@ void settingsview::onPress() {
         else if (s_sel == ITEM_SOUND) { s_sndSel = 0; show_page(MODE_SOUND); }
         else if (s_sel == ITEM_UNITS) { s_unitsSel = 0; show_page(MODE_UNITS); }
         else if (s_sel == ITEM_RANGE) { s_rangeSel = 0; show_page(MODE_RANGE); }
-        else if (s_sel == ITEM_WIFI) { diag::log("wifi: enter (open list)"); start_wifi_scan(); show_page(MODE_WIFI_LIST); }
+        else if (s_sel == ITEM_RADAR) { s_xSel = 0; s_xArm = -1; s_xMsg[0] = 0; show_page(MODE_RADAR); }
+        // A small menu first now, so the remembered networks have somewhere to live. The
+        // first-boot path does not come through here: it goes straight to the scan.
+        else if (s_sel == ITEM_WIFI) { s_xSel = 0; s_xArm = -1; s_xMsg[0] = 0; show_page(MODE_WIFI_MENU); }
+        else if (s_sel == ITEM_ASSIST) { s_xSel = 0; s_xArm = -1; s_xMsg[0] = 0; show_page(MODE_ASSIST); }
         else if (s_sel == ITEM_DESIGN) { s_designSel = 0; show_page(MODE_DESIGN_SELECT); }
         else if (s_sel == ITEM_ABOUT) { show_page(MODE_ABOUT); }
         else if (s_sel == ITEM_RESET) { show_page(MODE_RESET_CONFIRM); }
@@ -1568,6 +1830,86 @@ void settingsview::onPress() {
         }
     } else if (s_mode == MODE_WIFI_STATUS) {
         if (!s_wifiConnecting) show_page(MODE_WIFI_LIST);   // ignore while actively connecting
+    } else if (s_mode == MODE_RADAR) {
+        // Each push moves a row to its next value and saves it, through the same function
+        // the web page calls. Values set from the web that sit between steps land on the
+        // nearest one first.
+        const int r = s_xSel;
+        s_xMsg[0] = 0;
+        if (r == R_BIG) {
+            if (s_xArm != R_BIG) { s_xArm = R_BIG; refresh_x(); return; }
+            // Confirmed. Say so on the glass before the restart takes it away.
+            s_xArm = -1;
+            lv_label_set_text(s_xItems[R_BIG], "Restarting...");
+            wheel_layout(s_xItems, R_COUNT, s_xSel, s_xHl);
+            lv_refr_now(NULL);
+            host_radar_set_big_text(!host_radar_big_text(), 800);   // saves; loop() restarts
+            return;
+        }
+        s_xArm = -1;
+        if      (r == R_SWEEP)    host_radar_set_sweep(!host_radar_sweep(), true);
+        else if (r == R_TRAIL)    host_radar_set_trail((host_radar_trail() + 1) % 4, true);
+        else if (r == R_AIRPORTS) host_radar_set_airports(!host_radar_airports(), true);
+        else if (r == R_MAXAC)    host_radar_set_max_ac(MAXAC_STEPS[(nearest_step(MAXAC_STEPS, 5, (float)host_radar_max_ac()) + 1) % 5], true);
+        else if (r == R_MINALT)   host_radar_set_min_alt(MINALT_STEPS[(nearest_step(MINALT_STEPS, 5, (float)host_radar_min_alt()) + 1) % 5], true);
+        else if (r == R_GROUND)   host_radar_set_hide_ground(!host_radar_hide_ground(), true);
+        else if (r == R_MIL)      host_radar_set_mil_only(!host_radar_mil_only(), true);
+        else if (r == R_ALERT)    host_alert_set_mode((host_alert_mode() + 1) % 3, true);
+        else if (r == R_PROX) {
+            const int next = (prox_index() + 1) % 5;
+            host_alert_set_prox_km(next == 0 ? 0.0f : (float)PROX_STEPS[next] / prox_unit_factor(), true);
+        }
+        else if (r == R_ROTATE)   host_radar_set_rotation(ROT_STEPS[(nearest_step(ROT_STEPS, 4, (float)host_radar_rotation()) + 1) % 4], true);
+        else { app_shell::setCaptured(false); app_shell::openSwitcher(); return; }   // Back
+        refresh_x();
+    } else if (s_mode == MODE_WIFI_MENU) {
+        if (s_xSel == WM_JOIN) { diag::log("wifi: enter (open list)"); start_wifi_scan(); show_page(MODE_WIFI_LIST); }
+        else if (s_xSel == WM_KNOWN) { load_known(); s_xSel = 0; s_xArm = -1; s_xMsg[0] = 0; show_page(MODE_WIFI_KNOWN); }
+        else { app_shell::setCaptured(false); app_shell::openSwitcher(); }        // Back
+    } else if (s_mode == MODE_WIFI_KNOWN) {
+        if (s_xSel >= s_knownCount) {                                             // Back, one level
+            s_xSel = WM_KNOWN; s_xArm = -1; s_xMsg[0] = 0; show_page(MODE_WIFI_MENU);
+            return;
+        }
+        const int i = s_xSel;
+        char cur[33];
+        const bool isCur = host_wifi_current_ssid(cur, sizeof(cur)) && strcmp(cur, s_knownNames[i]) == 0;
+        if (s_xArm != i && !isCur) { s_xArm = i; s_xMsg[0] = 0; refresh_x(); return; }
+        // The current network goes straight to the shared refusal rather than being armed:
+        // host_wifi_known_forget() is what decides it cannot be forgotten, and it says so.
+        s_xArm = -1;
+        const int res = host_wifi_known_forget(s_knownNames[i]);
+        if (res == 2)      snprintf(s_xMsg, sizeof(s_xMsg), "The Orb is on that one. Join another first.");
+        else if (res == 0) snprintf(s_xMsg, sizeof(s_xMsg), "Forgot %.40s", s_knownNames[i]);
+        else               snprintf(s_xMsg, sizeof(s_xMsg), "Already forgotten");
+        diag::log("wifi: forget from Settings -> %d", res);   // the result only, never a name or a password
+        load_known();
+        refresh_x();
+    } else if (s_mode == MODE_ASSIST) {
+        const int r = s_xSel;
+        s_xMsg[0] = 0;
+        if (r != A_FORGET) s_xArm = -1;
+        if (r == A_WAKE) {
+            const int w = host_assist_wake();
+            if (w == 2) snprintf(s_xMsg, sizeof(s_xMsg), "The wake word did not start on this Orb");
+            else        host_assist_set_wake(w == 0);
+        } else if (r == A_VOICE) {
+            s_volTarget = VOL_VOICE; s_vol = host_assist_voice_vol();
+            show_page(MODE_VOLUME);
+            return;
+        } else if (r == A_DAVE) {
+            // A status line, not a control. Push re-reads it.
+        } else if (r == A_PAIR) {
+            // The four digits appear on screen by themselves (dave_link::tick); this page
+            // follows the state through wifi_tick.
+            if (host_dave_pair()) snprintf(s_xMsg, sizeof(s_xMsg), "looking for Dave...");
+            else                  snprintf(s_xMsg, sizeof(s_xMsg), "pairing is already running");
+        } else if (r == A_FORGET) {
+            if (!host_dave_paired() && host_dave_state() != 2) { s_xArm = -1; snprintf(s_xMsg, sizeof(s_xMsg), "not paired with Dave"); }
+            else if (s_xArm != A_FORGET) s_xArm = A_FORGET;
+            else { s_xArm = -1; host_dave_forget(); snprintf(s_xMsg, sizeof(s_xMsg), "Dave forgotten"); }
+        } else { app_shell::setCaptured(false); app_shell::openSwitcher(); return; }   // Back
+        refresh_x();
     } else if (s_mode == MODE_UNITS) {
         if (s_unitsSel == UNIT_MODE) {
             host_wx_units_set((host_wx_units_mode() + 1) % 3);   // Auto -> Metric -> Imperial -> Auto
@@ -1664,6 +2006,7 @@ void settingsview::onPress() {
     } else if (s_mode == MODE_VOLUME) {
         if (s_volTarget == VOL_TICK)       host_set_tick_volume(s_vol, true);
         else if (s_volTarget == VOL_CHIME) host_set_chime_volume(s_vol, true);
+        else if (s_volTarget == VOL_VOICE) host_assist_set_voice_vol(s_vol, true);
         else                             { host_set_volume(s_vol, true); host_sound_preview_beep(); }
         app_shell::setCaptured(false);      // back always exits to the switcher, not one level up
         app_shell::openSwitcher();
@@ -2227,6 +2570,46 @@ void settingsview::init() {
     lv_obj_set_style_text_font(unitshint, &lv_font_montserrat_14, 0);
     lv_obj_align(unitshint, LV_ALIGN_CENTER, 0, 150);
 
+    // --- shared list page (Radar / WiFi / Remembered / Assistant) ---
+    // One title, one note line, one pill and X_MAX rows, shared by four menus to keep the
+    // internal-RAM cost of Settings close to where it was. Background is set per mode in
+    // show_page(): opaque black on the WiFi pair (setup chrome), transparent elsewhere.
+    s_xPage = lv_obj_create(s_screen);
+    lv_obj_remove_style_all(s_xPage);
+    lv_obj_set_size(s_xPage, SCREEN_W, SCREEN_H); lv_obj_center(s_xPage);
+    lv_obj_clear_flag(s_xPage, LV_OBJ_FLAG_SCROLLABLE);
+    s_xTitle = lv_label_create(s_xPage);
+    lv_label_set_text(s_xTitle, "");
+    lv_obj_set_style_text_color(s_xTitle, C_DIM, 0);
+    lv_obj_set_style_text_font(s_xTitle, &lv_font_montserrat_16, 0);
+    lv_obj_align(s_xTitle, LV_ALIGN_CENTER, 0, -146);
+    reg_hint(s_xTitle);
+    // The answer to "what is this page telling me": the network the Orb is on, where Dave
+    // is, what a second push will do. Always shown, like the Location page's readout.
+    s_xNote = lv_label_create(s_xPage);
+    lv_label_set_text(s_xNote, "");
+    // One line, cut by measuring in set_note() rather than by LVGL's dot mode, which wraps
+    // first and then cut a too-long line to bare "..." on this box.
+    lv_obj_set_style_text_font(s_xNote, &lv_font_montserrat_14, 0);
+    lv_label_set_long_mode(s_xNote, LV_LABEL_LONG_CLIP);
+    lv_obj_set_size(s_xNote, X_NOTE_W, lv_font_get_line_height(&lv_font_montserrat_14));
+    lv_obj_set_style_text_color(s_xNote, C_GREY, 0);
+    lv_obj_set_style_text_align(s_xNote, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_xNote, LV_ALIGN_CENTER, 0, -124);
+    s_xHl = lv_obj_create(s_xPage);
+    style_highlight(s_xHl);
+    for (int i = 0; i < X_MAX; ++i) {
+        s_xItems[i] = lv_label_create(s_xPage);
+        lv_label_set_text(s_xItems[i], "");
+        // Font, opacity, position: wheel_layout(), called from refresh_x().
+    }
+    s_xHint = lv_label_create(s_xPage);
+    lv_label_set_text(s_xHint, "");
+    lv_obj_set_style_text_color(s_xHint, C_GREY, 0);
+    lv_obj_set_style_text_font(s_xHint, &lv_font_montserrat_14, 0);
+    lv_obj_align(s_xHint, LV_ALIGN_CENTER, 0, 150);
+    reg_hint(s_xHint);
+
     // --- volume page ---
     s_volPage = lv_obj_create(s_screen);
     lv_obj_remove_style_all(s_volPage);
@@ -2485,6 +2868,20 @@ void settingsview::destroy() {
     if (s_wifiTimer)   { lv_timer_del(s_wifiTimer);   s_wifiTimer   = nullptr; }
     settings_text::release();
     settings_art_release();
+    // fit_label() keeps each wheel row's full text on the label's user data, and LVGL
+    // does not free user data when it deletes an object. Without this, every rebuild after
+    // an eviction leaked one copy of every row's text.
+    {
+        struct { lv_obj_t **a; int n; } lists[] = {
+            { s_items, ITEM_COUNT }, { s_dspItems, DSP_COUNT }, { s_sndItems, SND_COUNT },
+            { s_unitsItems, UNIT_COUNT }, { s_rangeItems, RNG_COUNT }, { s_lmItems, LM_COUNT },
+            { s_chimeSelItems, CHIME_UI_MAX + 1 }, { s_themeSelItems, APP_THEME_COUNT + 1 },
+            { s_designItems, theme_select::MAX_THEMES + 1 }, { s_xItems, X_MAX },
+        };
+        for (auto &l : lists)
+            for (int i = 0; i < l.n; ++i)
+                if (l.a[i]) { free(lv_obj_get_user_data(l.a[i])); lv_obj_set_user_data(l.a[i], nullptr); }
+    }
     if (s_screen) { lv_obj_del(s_screen); s_screen = nullptr; }
     s_aboutImg = nullptr;
     s_aboutPage = nullptr;
@@ -2539,6 +2936,12 @@ void settingsview::destroy() {
     s_wifiStatusHint = nullptr;
     s_wifiStatusLbl = nullptr;
     s_wifiStatusPage = nullptr;
+    s_xPage = nullptr;
+    s_xTitle = nullptr;
+    s_xNote = nullptr;
+    s_xHint = nullptr;
+    s_xHl = nullptr;
+    memset(s_xItems, 0, sizeof(s_xItems));
     memset(s_chimeSelItems, 0, sizeof(s_chimeSelItems));
     memset(s_designItems, 0, sizeof(s_designItems));
     memset(s_dspItems, 0, sizeof(s_dspItems));
@@ -2631,6 +3034,17 @@ const char *settingsview::locCityText() {
     if (!s_screen) return nullptr;   // not built; see the note above this function
     if (!s_lmCity || lv_obj_has_flag(s_lmCity, LV_OBJ_FLAG_HIDDEN)) return nullptr;
     return lv_label_get_text(s_lmCity);
+}
+
+const char *settingsview::listRowText(int i) {
+    if (!s_screen || !s_xPage || lv_obj_has_flag(s_xPage, LV_OBJ_FLAG_HIDDEN)) return nullptr;
+    if (i < 0 || i >= x_count()) return nullptr;
+    return lv_label_get_text(s_xItems[i]);
+}
+
+const char *settingsview::listNoteText() {
+    if (!s_screen || !s_xNote || lv_obj_has_flag(s_xPage, LV_OBJ_FLAG_HIDDEN)) return nullptr;
+    return lv_label_get_text(s_xNote);
 }
 
 void settingsview::openAboutPage() {
