@@ -13,17 +13,28 @@
 //             a hash of the body. Replies come back signed the same way and are checked.
 //   routes    (the full list, statuses and fields are in OrbProtocol.swift)
 //             POST /orb/v1/warm?provider=&new=1  as listening starts; answers at once
+//             POST /orb/v1/listen  speech has started: {id} of a session to stream it into
+//             POST /orb/v1/listen/<id>/<seq>  the next chunk of the recording, raw 16 kHz 16-bit
+//                  mono PCM as audio/L16;rate=16000, seq from 0, at most 64000 bytes; anything
+//                  but 200 (404 older Dave or unknown id, 409 order, 410 expired, 413 too much)
+//                  and the Assistant sends the whole recording instead
 //             POST /orb/v1/ask?provider=&new=1&stream=1  the WAV; with stream=1 the reply comes
 //                  as soon as part 0 is being voiced: {audio, parts:-1, answer so far}
+//             POST /orb/v1/ask?listen=<id>&chunks=<n>&...  a streamed question, with the audio
+//                  not yet sent as an audio/L16 body; 412 means send the WAV after all
 //             GET  /orb/v1/audio/<id>/<k>  part k as 16 kHz PCM; a signed 204 past the last one
 //             GET  /orb/v1/answer/<id>[?wait=0]  the final text once the model is done
 //
 // K, the device id and the counter live in NVS. The counter is reserved in blocks so it never
-// repeats across a reboot without writing flash on every request.
+// repeats across a reboot without writing flash on every request. The flash write happens in
+// tick() (loop), never on the caller's task; a request that finds no reserved counter within
+// 2 s fails (-14) rather than reuse one, so a burst of requests (a streamed question) should
+// call reserveAhead() first.
 //
 // Threads: request() and the pairing job do network I/O and block, so they run on the worker
-// task this module owns (core 0) or on another core-0 task. tick() is for loop() (core 1): it
-// shows and hides the pairing code on screen.
+// task this module owns (core 0) or on another core-0 task with an internal-RAM stack (the
+// Assistant's uploader). One request is on the wire at a time; the others wait for it. tick()
+// is for loop() (core 1): it shows the pairing code and does the deferred NVS writes.
 #include <stddef.h>
 #include <stdint.h>
 
@@ -57,8 +68,12 @@ namespace dave_link {
     // (300 ms) and overall limit and no Bonjour retry: for the warm-up as listening starts,
     // which must not hold up the recording. Same thread rules as request().
     int  quickPost(const char *target, uint32_t timeoutMs);
+    // Make sure at least `n` (up to 64) counter values are reserved past the current one, so a
+    // burst of requests never waits for tick()'s flash write. Any task; returns at once.
+    void reserveAhead(uint32_t n);
     // Where the last request's time went, in ms: connect, sending the body, waiting for the
-    // reply's first line, reading the reply. For the Assistant's timing log.
+    // reply's first line, reading the reply. For the Assistant's timing log. Shared by every
+    // task that makes requests: read it straight after your own, with no other in flight.
     struct Timing { uint32_t connect, upload, wait, read; };
     Timing lastTiming();
 

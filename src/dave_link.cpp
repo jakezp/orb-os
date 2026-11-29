@@ -44,7 +44,6 @@ volatile Job s_job = Job::None;
 char s_name[41] = "Orb";
 lv_obj_t *s_panel = nullptr;
 dave_link::Timing s_timing = {};   // the last http(), written and read on the worker task
-bool s_quick = false;              // quickPost(): short connect, no rediscovery
 
 void set_error(const char *fmt, ...) {
     char b[sizeof(s_error)];
@@ -207,15 +206,17 @@ struct Reply { int status = -1; uint8_t *body = nullptr; size_t len = 0; char si
 
 uint8_t *ps_alloc(size_t n) { return (uint8_t *)heap_caps_malloc(n ? n : 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
 
+// quick: quickPost()'s short connect. A parameter rather than a flag, so another task's request
+// waiting on the lock can never pick it up.
 Reply http(const char *method, const char *target, const char *extraHeaders,
-           const uint8_t *body, size_t len, const char *ctype, uint32_t timeoutMs) {
+           const uint8_t *body, size_t len, const char *ctype, uint32_t timeoutMs, bool quick) {
     Reply r;
     s_timing = {};
     if (!s_host[0] || !s_port) { r.status = -2; return r; }
     WiFiClient c;
     c.setTimeout(timeoutMs / 1000 + 1);
     uint32_t mark = millis();
-    if (!c.connect(s_host, s_port, s_quick ? 300 : 3000)) { r.status = -3; return r; }
+    if (!c.connect(s_host, s_port, quick ? 300 : 3000)) { r.status = -3; return r; }
     s_timing.connect = millis() - mark; mark = millis();
     char head[512];
     const int hl = snprintf(head, sizeof(head),
@@ -327,7 +328,7 @@ void run_pairing() {
     mbedtls_base64_encode(pubB64, sizeof(pubB64), &bl, pub, 32); pubB64[bl] = 0;
     char body[160];
     const int n = snprintf(body, sizeof(body), "{\"device\":\"%s\",\"pub\":\"%s\"}", s_name, (const char *)pubB64);
-    Reply r = http("POST", "/orb/v1/pair", nullptr, (const uint8_t *)body, n, "application/json", 8000);
+    Reply r = http("POST", "/orb/v1/pair", nullptr, (const uint8_t *)body, n, "application/json", 8000, false);
     char pairing[24] = "", davePubB64[64] = "";
     if (r.status != 200 || !json_str(r.body, r.len, "pairing", pairing, sizeof(pairing)) ||
         !json_str(r.body, r.len, "pub", davePubB64, sizeof(davePubB64))) {
@@ -351,7 +352,7 @@ void run_pairing() {
     const uint32_t start = millis();
     while (millis() - start < PAIR_WAIT_MS && s_job == Job::Pair) {
         vTaskDelay(pdMS_TO_TICKS(2000));
-        Reply p = http("GET", target, nullptr, nullptr, 0, nullptr, 5000);
+        Reply p = http("GET", target, nullptr, nullptr, 0, nullptr, 5000, false);
         char st[16] = "";
         if (p.status == 200) json_str(p.body, p.len, "state", st, sizeof(st));
         if (!strcmp(st, "approved")) {
@@ -532,18 +533,34 @@ bool dave_link::setHost(const char *hostPort) {
 void dave_link::release(uint8_t *buf) { if (buf) heap_caps_free(buf); }
 dave_link::Timing dave_link::lastTiming() { return s_timing; }
 
+void dave_link::reserveAhead(uint32_t n) {
+    portENTER_CRITICAL(&s_mux);
+    const bool short_ = s_counter + n > s_reserved;
+    portEXIT_CRITICAL(&s_mux);
+    // tick() reserves a whole block past the higher of the two, CTR_BLOCK >= any n asked for.
+    if (short_) s_reservePending = true;
+}
+
+namespace {
+int signed_request(const char *method, const char *target, const uint8_t *body, size_t len,
+                   const char *ctype, uint8_t **out, size_t *outLen, uint32_t timeoutMs, bool quick);
+}
+
 int dave_link::quickPost(const char *target, uint32_t timeoutMs) {
-    s_quick = true;
-    const int st = request("POST", target, nullptr, 0, nullptr, nullptr, nullptr, timeoutMs);
-    s_quick = false;
-    return st;
+    return signed_request("POST", target, nullptr, 0, nullptr, nullptr, nullptr, timeoutMs, true);
 }
 
 int dave_link::request(const char *method, const char *target, const uint8_t *body, size_t len,
                        const char *ctype, uint8_t **out, size_t *outLen, uint32_t timeoutMs) {
+    return signed_request(method, target, body, len, ctype, out, outLen, timeoutMs, false);
+}
+
+namespace {
+int signed_request(const char *method, const char *target, const uint8_t *body, size_t len,
+                   const char *ctype, uint8_t **out, size_t *outLen, uint32_t timeoutMs, bool quick) {
     if (out) *out = nullptr;
     if (outLen) *outLen = 0;
-    if (!paired()) { set_error("Not paired with Dave."); return -10; }
+    if (!dave_link::paired()) { set_error("Not paired with Dave."); return -10; }
     const time_t now = time(nullptr);
     if (now < 1700000000) { set_error("The Orb's clock isn't set yet."); return -11; }
     if (xSemaphoreTake(s_reqLock, pdMS_TO_TICKS(timeoutMs)) != pdTRUE) { set_error("Busy."); return -12; }
@@ -557,8 +574,8 @@ int dave_link::request(const char *method, const char *target, const uint8_t *bo
         request_mac(s_key, method, target, counter, (int64_t)now, hash, sig);
         snprintf(headers, sizeof(headers), "X-Orb-Device: %s\r\nX-Orb-Counter: %llu\r\nX-Orb-Time: %lld\r\nX-Orb-Sig: %s\r\n",
                  s_device, (unsigned long long)counter, (long long)now, sig);
-        r = http(method, target, headers, body, len, ctype, timeoutMs);
-        if (r.status == -3 && attempt == 0 && !s_quick && discover()) { s_savePending = true; continue; }
+        r = http(method, target, headers, body, len, ctype, timeoutMs, quick);
+        if (r.status == -3 && attempt == 0 && !quick && discover()) { s_savePending = true; continue; }
         if (r.status > 0) {
             char bh[65], want[65];
             sha256_hex(r.body ? r.body : (const uint8_t *)"", r.len, bh);
@@ -578,6 +595,7 @@ int dave_link::request(const char *method, const char *target, const uint8_t *bo
     if (outLen) *outLen = r.len;
     return r.status;
 }
+}  // namespace
 
 bool dave_link::selfTest(char *report, size_t cap) {
     // Vectors produced by Dave's own CryptoKit code (OrbProtocol.swift) with fixed keys.

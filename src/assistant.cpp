@@ -12,6 +12,7 @@
 #include "wake_model_hey_jarvis.h"   // the stock stand-in
 #include "wake_model_hey_dave.h"     // the owner's own "hey dave" (tools/gen_wake_model.py, hey_dave.json)
 #include "wake_test_clip.h"          // ?orb wake test
+#include "listen_chunks.h"
 
 #include <Preferences.h>
 #include <freertos/idf_additions.h>
@@ -172,6 +173,96 @@ void parse_providers(const uint8_t *body, size_t len) {
 
 void le(uint8_t *h, int off, uint32_t v, int n) { for (int i = 0; i < n; ++i) h[off + i] = (v >> (8 * i)) & 0xff; }
 
+// ---- streaming the question while it is asked ----
+// Dave recognises speech as it arrives, so the question is sent while it is spoken: from 400 ms
+// before the speech began, a chunk whenever 400 ms has piled up, then /ask carries the rest
+// (usually nothing: the pause that ends a question is streamed while it is being waited out).
+//
+// The recorder must never wait on the network (the mic's DMA holds 64 ms), so a small task of
+// its own does the sending, reading the recording buffer behind the recorder. Its stack is
+// internal RAM, because lwIP asserts if TCP runs on a PSRAM stack, and it exists only while a
+// question is being heard. If it cannot start, or anything fails (an older Dave answers the
+// first request 404), the recording is still whole and goes as one WAV, as before.
+constexpr uint32_t UPLINK_STACK = 6144;
+constexpr size_t   UPLINK_MIN_INTERNAL = 28 * 1024;   // what WiFi and lwIP must keep
+constexpr uint32_t UPLINK_REQ_MS = 3000;
+
+struct Uplink {
+    const int16_t *pcm = nullptr;
+    volatile int  start = -1;        // first sample to send; -1 until speech starts
+    volatile int  recorded = 0;      // samples in the buffer so far
+    volatile bool ended = false;     // the recorder is done: send nothing more, /ask has the rest
+    volatile bool failed = false;
+    volatile bool done = true;       // the task has finished (or never ran); the fields below are settled
+    char     id[24] = "";
+    int      chunks = 0;             // chunks Dave has taken
+    int      sent = 0;               // absolute sample index Dave has up to
+    uint32_t bytes = 0, openMs = 0, sendMs = 0, slowMs = 0;
+    int      status = 0;             // the request that failed, if one did
+    uint32_t stackFree = 0;          // the task's stack high-water mark, bytes
+};
+Uplink s_up;
+
+void uplink_task(void *) {
+    Uplink &u = s_up;
+    while (u.start < 0 && !u.ended) vTaskDelay(pdMS_TO_TICKS(15));
+    if (u.start >= 0) {
+        uint32_t t = millis();
+        uint8_t *r = nullptr; size_t n = 0;
+        int st = dave_link::request("POST", "/orb/v1/listen", nullptr, 0, nullptr, &r, &n, UPLINK_REQ_MS);
+        u.openMs = millis() - t;
+        if (st != 200 || !json_text(r, n, "id", u.id, sizeof(u.id)) || !u.id[0]) { u.failed = true; u.status = st; u.id[0] = 0; }
+        dave_link::release(r);
+        u.sent = u.start;
+        while (!u.failed && !u.ended) {
+            const int k = listen_chunks::next(u.sent, u.recorded);
+            if (k == 0) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+            char path[64];
+            snprintf(path, sizeof(path), "/orb/v1/listen/%s/%d", u.id, u.chunks);
+            t = millis();
+            st = dave_link::request("POST", path, (const uint8_t *)(u.pcm + u.sent), (size_t)k * 2,
+                                    "audio/L16;rate=16000", nullptr, nullptr, UPLINK_REQ_MS);
+            const uint32_t took = millis() - t;
+            if (st != 200) { u.failed = true; u.status = st; break; }
+            u.sendMs += took; if (took > u.slowMs) u.slowMs = took;
+            u.sent += k; u.bytes += (uint32_t)k * 2; ++u.chunks;
+        }
+    }
+    u.stackFree = uxTaskGetStackHighWaterMark(nullptr);
+    u.done = true;              // last: run_question may reuse s_up from here on
+    vTaskDelete(nullptr);
+}
+
+// Start streaming the recording in `pcm`, if there is room for the task. False: record as before.
+bool uplink_begin(const int16_t *pcm) {
+    if (!s_up.done) return false;     // cannot happen (uplink_end waits), but never share s_up
+    s_up = Uplink();
+    s_up.pcm = pcm;
+    const size_t internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if (internal < UPLINK_MIN_INTERNAL + UPLINK_STACK) {
+        Serial.printf("[assist] not streaming: %u B internal RAM free\n", (unsigned)internal);
+        return false;
+    }
+    s_up.done = false;
+    if (xTaskCreatePinnedToCore(uplink_task, "uplink", UPLINK_STACK, nullptr, 1, nullptr, 0) != pdPASS) {
+        s_up.done = true;
+        return false;
+    }
+    return true;
+}
+
+// The recording is over: wait for the uploader to finish the chunk in flight. It never waits
+// on anything but its own request, whose timeouts bound this; the buffer must outlive it.
+void uplink_end() {
+    s_up.ended = true;
+    const uint32_t t = millis();
+    uint32_t said = 0;
+    while (!s_up.done) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+        if (millis() - t > 5000 * (said + 1)) { ++said; Serial.println("[assist] still waiting for the uploader"); }
+    }
+}
+
 // ---- one question, start to finish ----
 void run_question() {
     const int cap = SR * MAX_REC_S;
@@ -196,6 +287,10 @@ void run_question() {
         if (spent < 180) vTaskDelay(pdMS_TO_TICKS(180 - spent));
         audio_mic_enable(false); audio_mic_enable(true);
     }
+    // A streamed question takes a request per chunk: have the counters for them reserved now,
+    // while nothing is being recorded (tick() writes flash, which briefly stalls both cores).
+    dave_link::reserveAhead(48);
+    const bool streaming = uplink_begin(pcm);
     set_stage(Stage::Listening);
     status("Listening...");
     set_text(s_t->q, sizeof(s_t->q), "");
@@ -222,6 +317,7 @@ void run_question() {
         const float rms = sqrtf((float)(sum / n));
         if (rms > s_maxRms) s_maxRms = rms;
         got += n; elapsed += 30;
+        s_up.recorded = got;
         recent[at] = rms; at = (at + 1) % WIN; if (filled < WIN) ++filled;
         floor = recent[0];
         for (int i = 1; i < filled; ++i) if (recent[i] < floor) floor = recent[i];
@@ -232,7 +328,8 @@ void run_question() {
         if (!spoke) {
             if (rms > startBar) {
                 if (speechMs == 0) firstLoud = got - n;
-                speechMs += 30; if (speechMs >= MIN_SPEECH_MS) spoke = true;
+                speechMs += 30;
+                if (speechMs >= MIN_SPEECH_MS) { spoke = true; s_up.start = listen_chunks::start(firstLoud); }
             }
         } else if (rms > holdBar) {
             speechMs += 30; quietMs = 0;
@@ -248,38 +345,70 @@ void run_question() {
     // Send the question, not the room. The 1.2 s of quiet that ended it and the wait before it
     // began are a third of the recording, and every byte has to cross WiFi before Dave can start
     // listening. Keep 400 ms before the first loud frame and 300 ms after the last.
+    // (Streaming, the uploader has sent most of it already; the lead is trimmed only for a WAV.)
+    int lead = 0;
     if (spoke) {
         if (quietMs > 300) { const int cut = (int)((quietMs - 300) * SR / 1000); if (cut < got) got -= cut; }
-        const int lead = firstLoud - SR * 4 / 10;
-        if (lead > 0 && lead < got) { memmove(pcm, pcm + lead, (size_t)(got - lead) * 2); got -= lead; }
+        lead = listen_chunks::start(firstLoud);
+        if (lead >= got) lead = 0;
     }
     const uint32_t speechEnd = millis() - pauseMs;
+    if (streaming) uplink_end();                  // a chunk may be in flight; the buffer must outlast it
+    const bool viaStream = streaming && spoke && !s_up.failed && s_up.id[0];
+    if (streaming && spoke)
+        Serial.printf("[assist] streamed %d chunk(s), %lu B: open %lu ms, sending %lu ms (slowest %lu), stack free %lu B%s\n",
+                      s_up.chunks, (unsigned long)s_up.bytes, (unsigned long)s_up.openMs, (unsigned long)s_up.sendMs,
+                      (unsigned long)s_up.slowMs, (unsigned long)s_up.stackFree, viaStream ? "" : ", failed: sending the WAV");
+    if (streaming && s_up.failed) Serial.printf("[assist] stream request failed: %d\n", s_up.status);
+    auto trim_lead = [&]() {
+        if (lead > 0) { memmove(pcm, pcm + lead, (size_t)(got - lead) * 2); got -= lead; lead = 0; }
+    };
     if (!s_wakeOn) audio_mic_enable(false);
     s_level = 0;
     s_byWake = false;
     Serial.printf("[assist] heard %d samples, loudest frame %.0f, floor %.0f, speech %lu ms, %s\n",
                   got, s_maxRms, floor, (unsigned long)speechMs, spoke ? "spoke" : "silent");
-    if (!s_open) { heap_caps_free(wav); return; }
+    if (!s_open) { heap_caps_free(wav); return; }   // (a stream left open on Dave expires in a minute)
     // Nothing said in the follow-up window: the conversation simply rests. Not an error.
     if (!spoke && !s_stop && s_followUp) { heap_caps_free(wav); s_followUp = false; status(""); set_stage(Stage::Answered); return; }
     s_followUp = false;
     if (!spoke && !s_stop) { heap_caps_free(wav); fail("I didn't hear anything. Push to try again."); return; }
 
-    // WAV header in front of the samples, then off to Dave.
-    memcpy(wav, "RIFF", 4); le(wav, 4, 36 + got * 2, 4); memcpy(wav + 8, "WAVEfmt ", 8);
-    le(wav, 16, 16, 4); le(wav, 20, 1, 2); le(wav, 22, 1, 2); le(wav, 24, SR, 4); le(wav, 28, SR * 2, 4);
-    le(wav, 32, 2, 2); le(wav, 34, 16, 2); memcpy(wav + 36, "data", 4); le(wav, 40, got * 2, 4);
     set_stage(Stage::Thinking);
     status("Thinking...");
-    char target[64];
-    snprintf(target, sizeof(target), "/orb/v1/ask?provider=%s%s&stream=1", ALL[s_provider].id, s_fresh ? "&new=1" : "");
+    char target[128];
     uint8_t *reply = nullptr; size_t rlen = 0;
     const uint32_t t0 = millis();
-    const int st = dave_link::request("POST", target, wav, 44 + (size_t)got * 2, "audio/wav", &reply, &rlen, 90000);
+    int st = 0;
+    int tailBytes = -1;                           // -1: sent as a WAV
+    if (viaStream) {
+        // The chunks Dave already has, and what is left after them, which ends the question.
+        const int tail = listen_chunks::tail(s_up.sent, got);
+        tailBytes = tail * 2;
+        snprintf(target, sizeof(target), "/orb/v1/ask?listen=%s&chunks=%d&provider=%s%s&stream=1", s_up.id, s_up.chunks,
+                 ALL[s_provider].id, s_fresh ? "&new=1" : "");
+        st = dave_link::request("POST", target, (const uint8_t *)(pcm + s_up.sent), (size_t)tail * 2,
+                                "audio/L16;rate=16000", &reply, &rlen, 90000);
+        if (st == 412) {                          // Dave lost the session: send it all after all
+            Serial.println("[assist] 412 on the streamed question: sending the WAV");
+            dave_link::release(reply); reply = nullptr; rlen = 0;
+            tailBytes = -1;
+        }
+    }
+    if (tailBytes < 0) {
+        // WAV header in front of the samples, then off to Dave.
+        trim_lead();
+        memcpy(wav, "RIFF", 4); le(wav, 4, 36 + got * 2, 4); memcpy(wav + 8, "WAVEfmt ", 8);
+        le(wav, 16, 16, 4); le(wav, 20, 1, 2); le(wav, 22, 1, 2); le(wav, 24, SR, 4); le(wav, 28, SR * 2, 4);
+        le(wav, 32, 2, 2); le(wav, 34, 16, 2); memcpy(wav + 36, "data", 4); le(wav, 40, got * 2, 4);
+        snprintf(target, sizeof(target), "/orb/v1/ask?provider=%s%s&stream=1", ALL[s_provider].id, s_fresh ? "&new=1" : "");
+        st = dave_link::request("POST", target, wav, 44 + (size_t)got * 2, "audio/wav", &reply, &rlen, 90000);
+    }
     const dave_link::Timing askT = dave_link::lastTiming();
     const uint32_t tReply = millis();
     heap_caps_free(wav);
-    Serial.printf("[assist] %d after %lu ms\n", st, (unsigned long)(tReply - t0));
+    Serial.printf("[assist] %d after %lu ms (%s)\n", st, (unsigned long)(tReply - t0),
+                  tailBytes >= 0 ? "streamed" : "WAV");
     if (!s_open) { dave_link::release(reply); return; }
     char q[sizeof(Texts::q)] = "", a[sizeof(Texts::a)] = "", err[160] = "", clip[24] = "";
     int reply_parts = 0;
@@ -289,8 +418,9 @@ void run_question() {
         json_text(reply, rlen, "error", err, sizeof(err));
         json_text(reply, rlen, "audio", clip, sizeof(clip));
         reply_parts = json_int(reply, rlen, "parts");
-        Serial.printf("[assist] dave: stt %d, first text %d, llm %d ms\n", json_int(reply, rlen, "stt"),
-                      json_int(reply, rlen, "firstText"), json_int(reply, rlen, "llm"));
+        Serial.printf("[assist] dave: stt %d (live %d, %d chunk(s), %d ms of audio), first text %d, llm %d ms\n",
+                      json_int(reply, rlen, "stt"), json_int(reply, rlen, "live"), json_int(reply, rlen, "chunks"),
+                      json_int(reply, rlen, "audioMs"), json_int(reply, rlen, "firstText"), json_int(reply, rlen, "llm"));
     }
     dave_link::release(reply);
     if (q[0]) set_text(s_t->q, sizeof(s_t->q), q);
@@ -355,9 +485,10 @@ void run_question() {
             // upload, Dave's work, reading the reply), then the first part's fetch.
             for (int i = 0; i < 50 && !audio_pcm_started(); ++i) vTaskDelay(pdMS_TO_TICKS(2));
             const uint32_t heard = audio_pcm_started() ? audio_pcm_started() : millis();
-            Serial.printf("[assist] timing from speech end: pause %lu, request at %lu (connect %lu, upload %lu, dave %lu, read %lu), "
+            Serial.printf("[assist] timing from speech end: pause %lu, request at %lu (%s%d B, connect %lu, upload %lu, dave %lu, read %lu), "
                           "reply at %lu, first part at %lu, first sound at %lu ms\n",
                           (unsigned long)pauseMs, (unsigned long)(t0 - speechEnd),
+                          tailBytes >= 0 ? "streamed, tail " : "WAV ", tailBytes >= 0 ? tailBytes : got * 2,
                           (unsigned long)askT.connect, (unsigned long)askT.upload, (unsigned long)askT.wait, (unsigned long)askT.read,
                           (unsigned long)(tReply - speechEnd), (unsigned long)(tPart - speechEnd), (unsigned long)(heard - speechEnd));
             timed = true;
