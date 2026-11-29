@@ -1247,6 +1247,7 @@ namespace {
         settings_text::begin_frame();
         // The page titles and picker hints: stock chrome only. See s_hints.
         for (int i = 0; i < s_hintN; ++i) {
+            if (!s_hints[i]) continue;
             if (chrome().themed) lv_obj_add_flag(s_hints[i], LV_OBJ_FLAG_HIDDEN);
             else                 lv_obj_clear_flag(s_hints[i], LV_OBJ_FLAG_HIDDEN);
         }
@@ -2947,6 +2948,7 @@ void settingsview::destroy() {
     memset(s_dspItems, 0, sizeof(s_dspItems));
     memset(s_fbItems, 0, sizeof(s_fbItems));
     memset(s_hints, 0, sizeof(s_hints));
+    s_hintN = 0;   // or the rebuild registers after a run of nulls and show_page() trips on them
     memset(s_items, 0, sizeof(s_items));
     memset(s_lmItems, 0, sizeof(s_lmItems));
     memset(s_rangeItems, 0, sizeof(s_rangeItems));
