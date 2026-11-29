@@ -11,3 +11,9 @@
 bool net_fetch_psram(const char *url, const char *userAgent,
                      uint8_t **out, size_t *outLen, size_t maxLen,
                      int connectTimeoutMs, int totalTimeoutMs);
+
+#ifdef __EMSCRIPTEN__
+// Browser build only: log a request that was refused because the page has no network
+// (net_fetch.cpp). Shared by native_http.cpp so both GET paths say the same thing.
+void web_net_refuse(const char *url);
+#endif

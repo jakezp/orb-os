@@ -107,6 +107,31 @@ bool net_fetch_psram(const char *url, const char *userAgent,
     return true;
 }
 
+#elif defined(__EMSCRIPTEN__)
+// Browser build (tools/build_web.sh): no network at all, on purpose. A page can only use
+// the browser's fetch(), most of the services the Orb talks to refuse cross-origin
+// requests, and the browser build exists for theme work, which needs the screens and the
+// art rather than live data. So every request fails at once, the way it does on a device
+// with no WiFi, and each screen shows its own sample or empty state. The simulator's mock
+// aircraft, mock forecast and mock route lookups are unaffected: they never fetch.
+#include <cstdio>
+
+void web_net_refuse(const char *url) {
+    static unsigned s_count = 0;
+    ++s_count;
+    if (s_count <= 12 || s_count % 200 == 0)
+        printf("[net] browser build has no network (request %u refused): %s\n", s_count, url ? url : "");
+}
+
+bool net_fetch_psram(const char *url, const char *userAgent,
+                     uint8_t **out, size_t *outLen, size_t maxLen,
+                     int connectTimeoutMs, int totalTimeoutMs) {
+    (void)userAgent; (void)maxLen; (void)connectTimeoutMs; (void)totalTimeoutMs;
+    *out = nullptr; *outLen = 0;
+    web_net_refuse(url);
+    return false;
+}
+
 #else
 // Desktop/native build: no PSRAM, no fragmented-heap concerns — a single libcurl GET
 // straight into a malloc'd buffer covers it. The maxLen cap is preserved so a runaway

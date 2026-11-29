@@ -1,4 +1,15 @@
 #include "native_http.h"
+#ifdef __EMSCRIPTEN__
+// Browser build: no network (see net_fetch.cpp for why). Fails at once, like an Orb with
+// no WiFi, so Settings' city search finds nothing and "use my location" reports failure.
+#include "net_fetch.h"
+bool native_https_get(const char *url, const char *userAgent, std::string &body, int timeoutMs) {
+    (void)userAgent; (void)timeoutMs;
+    body.clear();
+    web_net_refuse(url);
+    return false;
+}
+#else
 #include <curl/curl.h>
 #include <cstdio>
 
@@ -32,3 +43,4 @@ bool native_https_get(const char *url, const char *userAgent, std::string &body,
     }
     return !body.empty();
 }
+#endif
