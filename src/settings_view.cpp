@@ -596,16 +596,49 @@ namespace {
     constexpr float ROW_CAP_MIN = 200.0f;
     float row_cap() { return fmaxf(ROW_CAP_MIN, (float)chrome().hlW); }
     // A fixed label (not a wheel row) centred `y` px from the middle: as wide as the glass
-    // allows across `lines` lines of its face, at most `maxW`, wrapped or dot-cut to that.
-    // Called at refresh time rather than once at build, because the radius depends on which
-    // chrome the page is showing in.
-    void fit_fixed(lv_obj_t *l, int y, int lines, float maxW) {
+    // allows across `lines` lines of its face, at most `maxW`. Several lines wrap; one line is
+    // cut to fit with "..." by MEASURING the text it holds now, so set the full text first.
+    // Not LVGL's dot mode: that cuts against whatever box the label had at the last layout
+    // pass, and on a page's first show it turned the place name into a bare "..." (the
+    // wheel_layout note has the same story). Called at refresh time rather than once at
+    // build, because the radius depends on which chrome the page is showing in.
+    // keepEnd cuts from the front instead ("...rd123"), for the password being typed, where
+    // the end is the character just entered.
+    void fit_fixed(lv_obj_t *l, int y, int lines, float maxW, bool keepEnd = false) {
         if (!l) return;
-        const float half = lines * lv_font_get_line_height(lv_obj_get_style_text_font(l, 0)) * 0.5f;
-        lv_obj_set_width(l, (lv_coord_t)fmaxf(60.0f, fminf(maxW, glass_w(y - half, y + half))));
-        lv_label_set_long_mode(l, lines > 1 ? LV_LABEL_LONG_WRAP : LV_LABEL_LONG_DOT);
+        const lv_font_t *f = lv_obj_get_style_text_font(l, 0);
+        const float half = lines * lv_font_get_line_height(f) * 0.5f;
+        const lv_coord_t w = (lv_coord_t)fmaxf(60.0f, fminf(maxW, glass_w(y - half, y + half)));
+        lv_obj_set_width(l, w);
+        lv_label_set_long_mode(l, lines > 1 ? LV_LABEL_LONG_WRAP : LV_LABEL_LONG_CLIP);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_align(l, LV_ALIGN_CENTER, 0, y);
+        if (lines > 1) return;
+        char buf[96];
+        snprintf(buf, sizeof(buf), "%s", lv_label_get_text(l));
+        lv_point_t sz;
+        lv_txt_get_size(&sz, buf, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (sz.x <= w) return;
+        if (keepEnd) {
+            const char *src = lv_label_get_text(l);
+            const size_t n = strlen(src);
+            size_t from = 0;
+            while (sz.x > w && from + 1 < n) {
+                ++from;
+                snprintf(buf, sizeof(buf), "...%s", src + from);
+                lv_txt_get_size(&sz, buf, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            }
+            lv_label_set_text(l, buf);
+            return;
+        }
+        size_t keep = strlen(buf);
+        while (sz.x > w && keep > 1) {
+            --keep;
+            while (keep > 1 && buf[keep - 1] == ' ') --keep;
+            memcpy(buf + keep, "...", 4);
+            lv_txt_get_size(&sz, buf, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        }
+        lv_label_set_text(l, buf);
     }
 
     // Every one of the 7 highlight pills (main menu + the 6 sub-lists below)
@@ -1229,8 +1262,6 @@ namespace {
     }
 
     void refresh_recent() {
-        fit_fixed(s_recName, -14, 1, row_cap());
-        fit_fixed(s_recCoord, 20, 1, row_cap());
         if (s_recCount == 0) {
             lv_label_set_text(s_recName, "No recent cities");
             lv_label_set_text(s_recCoord, "search to add one");
@@ -1242,6 +1273,8 @@ namespace {
             lv_label_set_text(s_recName, "Back");
             lv_label_set_text(s_recCoord, "");
         }
+        fit_fixed(s_recName, -14, 1, row_cap());
+        fit_fixed(s_recCoord, 20, 1, row_cap());
     }
 
     void load_recents() {
@@ -1592,7 +1625,7 @@ namespace {
     void refresh_wifi_pass() {
         lv_label_set_text(s_passText, s_pass[0] ? s_pass : "(enter password)");
         lv_obj_set_style_text_font(s_passText, &lv_font_montserrat_26, 0);   // reading back what you typed matters
-        fit_fixed(s_passText, -70, 1, 320.0f);   // inside the glass, whichever chrome
+        fit_fixed(s_passText, -70, 1, 320.0f, true);   // inside the glass, the newest letters showing
         for (int k = 0; k < 7; ++k) {
             const int idx = s_wkbIdx - 3 + k;
             const bool hot = (k == 3);
