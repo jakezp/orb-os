@@ -47,6 +47,10 @@ namespace dave_link {
     int  request(const char *method, const char *target, const uint8_t *body, size_t len,
                  const char *contentType, uint8_t **out, size_t *outLen, uint32_t timeoutMs);
     void release(uint8_t *buf);
+    // Where the last request's time went, in ms: connect, sending the body, waiting for the
+    // reply's first line, reading the reply. For the Assistant's timing log.
+    struct Timing { uint32_t connect, upload, wait, read; };
+    Timing lastTiming();
 
     // Run `job` on dave_link's worker (core 0, internal-RAM stack), where request() may be
     // called. False if the worker is already busy. The Assistant's questions run this way.

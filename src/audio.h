@@ -73,6 +73,8 @@ void audio_release_pcm(const uint8_t *pcm);
 void audio_play_pcm_mono(const uint8_t *pcm, size_t bytes, bool ignoreMute = false);
 // True while `pcm` is queued or playing.
 bool audio_pcm_playing(const uint8_t *pcm);
+// millis() when the last mono PCM's first samples went to the codec; 0 while it is queued.
+uint32_t audio_pcm_started();
 // The level mono playback (spoken answers) uses, 0..100, independent of the alert volume; -1
 // follows the device volume. Read per chunk, so a change lands mid-answer.
 void audio_set_voice_level(int pct);

@@ -43,6 +43,7 @@ void (*volatile s_custom)() = nullptr;    // a caller's job (the Assistant's que
 volatile Job s_job = Job::None;
 char s_name[41] = "Orb";
 lv_obj_t *s_panel = nullptr;
+dave_link::Timing s_timing = {};   // the last http(), written and read on the worker task
 
 void set_error(const char *fmt, ...) {
     char b[sizeof(s_error)];
@@ -208,10 +209,13 @@ uint8_t *ps_alloc(size_t n) { return (uint8_t *)heap_caps_malloc(n ? n : 1, MALL
 Reply http(const char *method, const char *target, const char *extraHeaders,
            const uint8_t *body, size_t len, const char *ctype, uint32_t timeoutMs) {
     Reply r;
+    s_timing = {};
     if (!s_host[0] || !s_port) { r.status = -2; return r; }
     WiFiClient c;
     c.setTimeout(timeoutMs / 1000 + 1);
+    uint32_t mark = millis();
     if (!c.connect(s_host, s_port, 3000)) { r.status = -3; return r; }
+    s_timing.connect = millis() - mark; mark = millis();
     char head[512];
     const int hl = snprintf(head, sizeof(head),
         "%s %s HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\nContent-Type: %s\r\nContent-Length: %u\r\n%s\r\n",
@@ -236,6 +240,7 @@ Reply http(const char *method, const char *target, const char *extraHeaders,
         r.status = -4;
         return r;
     }
+    s_timing.upload = millis() - mark; mark = millis();
     const uint32_t until = millis() + timeoutMs;
     String line;
     long contentLength = -1;
@@ -245,7 +250,7 @@ Reply http(const char *method, const char *target, const char *extraHeaders,
         if (!c.available()) { if (!c.connected()) { r.status = -6; return r; } delay(5); continue; }
         line = c.readStringUntil('\n');
         line.trim();
-        if (first) { r.status = line.substring(9, 12).toInt(); first = false; continue; }
+        if (first) { r.status = line.substring(9, 12).toInt(); first = false; s_timing.wait = millis() - mark; mark = millis(); continue; }
         if (line.length() == 0) break;
         const int colon = line.indexOf(':');
         if (colon < 0) continue;
@@ -266,6 +271,7 @@ Reply http(const char *method, const char *target, const char *extraHeaders,
         else delay(2);
     }
     if (got != (size_t)contentLength) { heap_caps_free(r.body); r.body = nullptr; r.status = -6; return r; }
+    s_timing.read = millis() - mark;
     r.len = got;
     return r;
 }
@@ -510,6 +516,7 @@ bool dave_link::setHost(const char *hostPort) {
 }
 
 void dave_link::release(uint8_t *buf) { if (buf) heap_caps_free(buf); }
+dave_link::Timing dave_link::lastTiming() { return s_timing; }
 
 int dave_link::request(const char *method, const char *target, const uint8_t *body, size_t len,
                        const char *ctype, uint8_t **out, size_t *outLen, uint32_t timeoutMs) {

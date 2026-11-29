@@ -213,6 +213,10 @@ void run_question() {
         }
         if (!spoke && elapsed >= (s_followUp ? FOLLOW_UP_MS : NO_SPEECH_MS)) break;
     }
+    // When the speaking stopped: the pause that ended it is not part of the answer's wait, but
+    // the person heard it as one, so the timing log counts from here.
+    const uint32_t pauseMs = (spoke && quietMs >= END_PAUSE_MS) ? quietMs : 0;
+    const uint32_t speechEnd = millis() - pauseMs;
     if (!s_wakeOn) audio_mic_enable(false);
     s_level = 0;
     s_byWake = false;
@@ -235,8 +239,10 @@ void run_question() {
     uint8_t *reply = nullptr; size_t rlen = 0;
     const uint32_t t0 = millis();
     const int st = dave_link::request("POST", target, wav, 44 + (size_t)got * 2, "audio/wav", &reply, &rlen, 90000);
+    const dave_link::Timing askT = dave_link::lastTiming();
+    const uint32_t tReply = millis();
     heap_caps_free(wav);
-    Serial.printf("[assist] %d after %lu ms\n", st, (unsigned long)(millis() - t0));
+    Serial.printf("[assist] %d after %lu ms\n", st, (unsigned long)(tReply - t0));
     if (!s_open) { dave_link::release(reply); return; }
     char q[sizeof(Texts::q)] = "", a[sizeof(Texts::a)] = "", err[160] = "", clip[24] = "";
     int reply_parts = 0;
@@ -246,6 +252,8 @@ void run_question() {
         json_text(reply, rlen, "error", err, sizeof(err));
         json_text(reply, rlen, "audio", clip, sizeof(clip));
         reply_parts = json_int(reply, rlen, "parts");
+        Serial.printf("[assist] dave: stt %d, first text %d, llm %d ms\n", json_int(reply, rlen, "stt"),
+                      json_int(reply, rlen, "firstText"), json_int(reply, rlen, "llm"));
     }
     dave_link::release(reply);
     if (q[0]) set_text(s_t->q, sizeof(s_t->q), q);
@@ -275,7 +283,9 @@ void run_question() {
     uint8_t *cur = nullptr, *next = nullptr; size_t curLen = 0, nextLen = 0;
     const uint32_t tv = millis();
     if (!fetch(0, &cur, &curLen)) { status(""); set_stage(Stage::Answered); return; }
-    Serial.printf("[assist] first voice part after %lu ms; %d part(s)\n", (unsigned long)(millis() - tv), total);
+    const uint32_t tPart = millis();
+    Serial.printf("[assist] first voice part after %lu ms; %d part(s)\n", (unsigned long)(tPart - tv), total);
+    bool timed = false;
     set_stage(Stage::Speaking);
     status("");
     s_stop = false;
@@ -283,6 +293,19 @@ void run_question() {
     for (int k = 0; k < total && cur; ++k) {
         audio_play_pcm_mono(cur, curLen, true);
         if (k + 1 < total && !s_stop) fetch(k + 1, &next, &nextLen);    // while this one plays
+        if (!timed) {
+            // The first sound, and where every millisecond before it went, measured from the
+            // end of speech: the pause that ended the question, then the request (connect,
+            // upload, Dave's work, reading the reply), then the first part's fetch.
+            for (int i = 0; i < 50 && !audio_pcm_started(); ++i) vTaskDelay(pdMS_TO_TICKS(2));
+            const uint32_t heard = audio_pcm_started() ? audio_pcm_started() : millis();
+            Serial.printf("[assist] timing from speech end: pause %lu, request at %lu (connect %lu, upload %lu, dave %lu, read %lu), "
+                          "reply at %lu, first part at %lu, first sound at %lu ms\n",
+                          (unsigned long)pauseMs, (unsigned long)(t0 - speechEnd),
+                          (unsigned long)askT.connect, (unsigned long)askT.upload, (unsigned long)askT.wait, (unsigned long)askT.read,
+                          (unsigned long)(tReply - speechEnd), (unsigned long)(tPart - speechEnd), (unsigned long)(heard - speechEnd));
+            timed = true;
+        }
         const uint32_t until = millis() + (uint32_t)(curLen / 32) + 3000;
         while (audio_pcm_playing(cur) && !s_stop && s_open && millis() < until) vTaskDelay(pdMS_TO_TICKS(20));
         audio_release_pcm(cur);
