@@ -209,9 +209,9 @@ namespace {
     // me that notification now?" They stay on the setup path, where a stranger meets the
     // knob for the first time, and go with the theme everywhere else; the main wheel never
     // had either. Registered as they are built, shown or hidden in show_page().
-    lv_obj_t *s_hints[24] = { nullptr };
+    lv_obj_t *s_hints[32] = { nullptr };
     int       s_hintN = 0;
-    void reg_hint(lv_obj_t *h) { if (h && s_hintN < 24) s_hints[s_hintN++] = h; }
+    void reg_hint(lv_obj_t *h) { if (h && s_hintN < (int)(sizeof(s_hints) / sizeof(s_hints[0]))) s_hints[s_hintN++] = h; }
     const Chrome &chrome() {
         // Fixed, and deliberately the stock values rather than a copy of any theme's.
         static const Chrome SYSTEM = {
@@ -502,9 +502,9 @@ namespace {
     // Said once, unmissably, at the only moment it is actionable.
     lv_obj_t *s_noSdPage = nullptr;
 
-    // Is the page currently on screen part of the path from "no network" to "network"?
+    // Is the page on screen part of the RECOVERY path, from "nothing works" to "network"?
     // Those screens are SYSTEM CHROME: fixed white on black, the compiled font, no theme
-    // lookups at all. Everything else in Settings stays themed as before.
+    // lookups at all. Everything else in Settings wears the theme.
     //
     // Three reasons, and the third is the one that decides it.
     //
@@ -516,20 +516,29 @@ namespace {
     // working device, which needs setup. A bad theme would strand a stranger with no path
     // back and nothing on screen to explain why.
     //
-    // The network list and the character strip are reachable from Settings on a working
-    // device too, so they are unthemed there as well. That is deliberate rather than a side
-    // effect: they are recovery surfaces and it is honest for them to look like it.
+    // So the recovery path is: first boot (both its choice screens), the no-card notice, and
+    // the WiFi pages WHEN THEY WERE REACHED FROM ONE OF THOSE. The network list, password
+    // strip and connect status are also an ordinary Settings page on a working, themed Orb,
+    // and there they used to stay stock too, on the reasoning that they were "recovery
+    // surfaces" wherever they appeared. Zion, on Steam Punk (2026-11-29), saw the one part of
+    // his Orb that ignored his design, and on a device that is already on a network, with a
+    // card in and a theme that drew every other page, none of the three reasons applies. How
+    // the pages were entered is what decides it, and is tracked rather than guessed:
+    // s_firstBootPrompt is set by the first-boot choice (which the no-card notice chains
+    // into) and cleared by Settings > WiFi > Join; s_noCardBoot by the no-card notice, for
+    // the rest of the boot, because without a card there is no theme worth trusting.
     //
     // The splash is NOT in this set even though it precedes setup. It is decorative and
     // transient, and a splash that renders badly still lets you reach everything below.
     bool s_systemChrome = false;
     bool s_systemChromeFwd() { return s_systemChrome; }
+    bool s_firstBootPrompt = false;    // WiFi entered from first boot; swaps the list's hint text
+    bool s_noCardBoot      = false;    // this boot showed the no-card notice
     bool mode_is_system_chrome(Mode m) {
-        // The WiFi menu and its Remembered list lead to the network list, so they are on the
-        // way back to a network and get the same stock look.
-        return m == MODE_NO_SDCARD  || m == MODE_FIRSTBOOT      || m == MODE_FIRSTBOOT_PHONE
-            || m == MODE_WIFI_LIST  || m == MODE_WIFI_PASSWORD  || m == MODE_WIFI_STATUS
-            || m == MODE_WIFI_MENU  || m == MODE_WIFI_KNOWN;
+        if (m == MODE_NO_SDCARD || m == MODE_FIRSTBOOT || m == MODE_FIRSTBOOT_PHONE) return true;
+        const bool wifiPage = m == MODE_WIFI_LIST || m == MODE_WIFI_PASSWORD || m == MODE_WIFI_STATUS
+                           || m == MODE_WIFI_MENU || m == MODE_WIFI_KNOWN;
+        return wifiPage && (s_firstBootPrompt || s_noCardBoot);
     }
 
     // Pages that paint their OWN full-screen picture, so the Settings plate and glass must
@@ -554,7 +563,6 @@ namespace {
     lv_obj_t *s_wifiHl        = nullptr;    // highlight bar
     lv_obj_t *s_wifiRows[WIFI_VISIBLE] = { nullptr };
     lv_obj_t *s_wifiListHint  = nullptr;
-    bool      s_firstBootPrompt = false;    // set by openWifiSetupPrompt(); swaps the WiFi list's hint text
     lv_obj_t *s_wifiPassPage  = nullptr;    // password: text line + character strip
     lv_obj_t *s_wifiPassTitle = nullptr;
     lv_obj_t *s_passText      = nullptr;
@@ -1270,6 +1278,7 @@ namespace {
     }
 
     void refresh_wifi_list();     // defined below (used by show_page)
+    void style_wifi_pages();
     void refresh_wifi_pass();
 
     // Re-decodes on every entry rather than caching: splash_art_decode()'s target buffer
@@ -1368,9 +1377,10 @@ namespace {
         lv_obj_add_flag(s_designNoticePage, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_xPage, LV_OBJ_FLAG_HIDDEN);
         if (m == MODE_RADAR || m == MODE_WIFI_MENU || m == MODE_WIFI_KNOWN || m == MODE_ASSIST) {
-            // One page, two looks: the WiFi pair are setup chrome (opaque black, stock pill),
-            // Radar and Assistant are themed like Display. Restyled on every show because the
-            // pill was built under whichever chrome was current at init.
+            // One page, two looks: opaque black and the stock pill on the recovery path (the
+            // WiFi pair after first boot or a missing card), themed like Display otherwise.
+            // Restyled on every show because the pill was built under whichever chrome was
+            // current at init.
             lv_obj_set_style_bg_color(s_xPage, lv_color_black(), 0);
             lv_obj_set_style_bg_opa(s_xPage, s_systemChrome ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
             style_highlight(s_xHl);
@@ -1392,9 +1402,9 @@ namespace {
         else if (m == MODE_FIRSTBOOT)       { lv_obj_clear_flag(s_fbPage, LV_OBJ_FLAG_HIDDEN); refresh_firstboot(); }
         else if (m == MODE_FIRSTBOOT_PHONE) { lv_obj_clear_flag(s_fbPhonePage, LV_OBJ_FLAG_HIDDEN); }
         else if (m == MODE_NO_SDCARD)       { lv_obj_clear_flag(s_noSdPage, LV_OBJ_FLAG_HIDDEN); }
-        else if (m == MODE_WIFI_LIST)     { lv_obj_clear_flag(s_wifiListPage, LV_OBJ_FLAG_HIDDEN); refresh_wifi_list(); }
-        else if (m == MODE_WIFI_PASSWORD) { lv_obj_clear_flag(s_wifiPassPage, LV_OBJ_FLAG_HIDDEN); refresh_wifi_pass(); }
-        else if (m == MODE_WIFI_STATUS)   { lv_obj_clear_flag(s_wifiStatusPage, LV_OBJ_FLAG_HIDDEN); }
+        else if (m == MODE_WIFI_LIST)     { style_wifi_pages(); lv_obj_clear_flag(s_wifiListPage, LV_OBJ_FLAG_HIDDEN); refresh_wifi_list(); }
+        else if (m == MODE_WIFI_PASSWORD) { style_wifi_pages(); lv_obj_clear_flag(s_wifiPassPage, LV_OBJ_FLAG_HIDDEN); refresh_wifi_pass(); }
+        else if (m == MODE_WIFI_STATUS)   { style_wifi_pages(); lv_obj_clear_flag(s_wifiStatusPage, LV_OBJ_FLAG_HIDDEN); }
         else if (m == MODE_THEME_SELECT)  { lv_obj_clear_flag(s_themeSelPage, LV_OBJ_FLAG_HIDDEN); refresh_themeSelect(); }
         else if (m == MODE_THEME_NOTICE)  { lv_obj_clear_flag(s_themeNoticePage, LV_OBJ_FLAG_HIDDEN); }
         else if (m == MODE_DESIGN_SELECT) { lv_obj_clear_flag(s_designPage, LV_OBJ_FLAG_HIDDEN); refresh_designSelect(); }
@@ -1431,12 +1441,87 @@ namespace {
         else                         snprintf(out, n, "Back");
     }
 
+    // The text colour a WiFi page label takes: the theme's selected-row or row ink when the
+    // page is themed, the stock colour it was built with otherwise.
+    void wifi_ink(lv_obj_t *l, lv_color_t stock, bool primary) {
+        if (!l) return;
+        const Chrome &c = chrome();
+        lv_obj_set_style_text_color(l, c.themed ? lv_color_hex(primary ? c.selColor : c.itemColor) : stock, 0);
+        lv_obj_set_style_text_opa(l, LV_OPA_COVER, 0);
+    }
+
+    // Under the theme the character strip and the password sit on a dark band. They stay in
+    // the compiled face at 44 and 22 px, because picking a password one character at a time
+    // is the one job on this device where a decorative face's "l" against its "I" matters,
+    // and over a busy plate the band is what keeps them readable. Never on the stock page,
+    // which is black already.
+    lv_obj_t *s_wkBand = nullptr;
+    constexpr int WK_STRIP_Y = 20;   // the strip's line, from the centre
+
+    // Restyle the three WiFi pages for the chrome now in force. Called by show_page() each
+    // time one of them is shown, because the same pages are stock on the recovery path and
+    // themed from Settings.
+    void style_wifi_pages() {
+        const Chrome &c = chrome();
+        lv_obj_t *pages[] = { s_wifiListPage, s_wifiPassPage, s_wifiStatusPage };
+        for (lv_obj_t *p : pages)
+            lv_obj_set_style_bg_opa(p, c.themed ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
+        // The list's pill: the stock 320 x 40 bar on the recovery path, the theme's own
+        // highlight otherwise.
+        if (c.themed) style_highlight(s_wifiHl);
+        else {
+            lv_obj_remove_style_all(s_wifiHl);
+            lv_obj_set_size(s_wifiHl, 320, 40);
+            lv_obj_set_style_radius(s_wifiHl, 10, 0);
+            lv_obj_set_style_bg_color(s_wifiHl, C_HL, 0);
+            lv_obj_set_style_bg_opa(s_wifiHl, LV_OPA_COVER, 0);
+        }
+        // Password page.
+        wifi_ink(s_wifiPassTitle, C_DIM, false);
+        fit_fixed(s_wifiPassTitle, -118, 1, 300.0f);
+        wifi_ink(s_passText, C_WHITE, true);
+        wifi_ink(s_wifiPassHint, C_GREY, false);
+        fit_fixed(s_wifiPassHint, 120, 2, 300.0f);
+        if (s_wkBand) {
+            if (c.themed) {
+                lv_obj_set_size(s_wkBand, (lv_coord_t)glass_w(WK_STRIP_Y - 36, WK_STRIP_Y + 36), 72);
+                lv_obj_align(s_wkBand, LV_ALIGN_CENTER, 0, WK_STRIP_Y);
+                lv_obj_clear_flag(s_wkBand, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(s_wkBand, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        // Status page: the theme's selected-row face when it has one, wrapped inside the glass.
+        if (s_wifiStatusLbl) {
+            const lv_font_t *f = &lv_font_montserrat_20;
+#if CUSTOM_HAS_SETTINGS
+            if (c.themed) f = theme_font::settings_sel();
+#endif
+            lv_obj_set_style_text_font(s_wifiStatusLbl, f, 0);
+            wifi_ink(s_wifiStatusLbl, C_WHITE, true);
+            fit_fixed(s_wifiStatusLbl, -20, 4, 340.0f);
+        }
+        wifi_ink(s_wifiStatusHint, C_GREY, false);
+        fit_fixed(s_wifiStatusHint, 90, 1, 300.0f);
+    }
+
     void refresh_wifi_list() {
+        const Chrome &c = chrome();
+#if CUSTOM_HAS_SETTINGS
+        // The themed rows are painted like every wheel row, so glow and all; this page draws
+        // straight onto the shared canvas and has to clear what it drew last.
+        const bool painted = c.themed && settings_text::available();
+        if (painted) settings_text::begin_frame();
+#else
+        const bool painted = false;
+#endif
         if (s_wifiScanning) {
             lv_obj_add_flag(s_wifiHl, LV_OBJ_FLAG_HIDDEN);
             for (int r = 0; r < WIFI_VISIBLE; ++r) lv_label_set_text(s_wifiRows[r], "");
-            lv_label_set_text(s_wifiRows[WIFI_VISIBLE / 2], "Scanning...");
-            lv_obj_set_style_text_color(s_wifiRows[WIFI_VISIBLE / 2], C_DIM, 0);
+            lv_obj_t *mid = s_wifiRows[WIFI_VISIBLE / 2];
+            lv_label_set_text(mid, "Scanning...");
+            lv_obj_set_style_text_color(mid, c.themed ? lv_color_hex(c.itemColor) : C_DIM, 0);
+            lv_obj_set_style_text_opa(mid, LV_OPA_COVER, 0);
             lv_label_set_text(s_wifiListHint, "");
             return;
         }
@@ -1458,10 +1543,40 @@ namespace {
                 // The SELECTED row scrolls instead, so the one network you are about to pick
                 // can always be read in full. Unselected rows never move, so a screen nobody
                 // is touching is still.
-                lv_label_set_long_mode(s_wifiRows[r],
-                    isSel ? LV_LABEL_LONG_SCROLL_CIRCULAR : LV_LABEL_LONG_DOT);
-                lv_label_set_text(s_wifiRows[r], nm);
-                lv_obj_set_style_text_color(s_wifiRows[r], isSel ? C_WHITE : C_GREY, 0);
+                //
+                // Themed: the theme's faces and inks, and the row as wide as the glass at its
+                // height allows, no wider than the theme's highlight. Stock: Montserrat 26
+                // in white and grey, as wide as the stock glass allows, at most 400 px.
+                lv_obj_t *row = s_wifiRows[r];
+                const lv_font_t *f = &lv_font_montserrat_26;
+#if CUSTOM_HAS_SETTINGS
+                if (c.themed) f = isSel ? theme_font::settings_sel() : theme_font::settings_item();
+#endif
+                const int y = -(WIFI_VISIBLE - 1) * WIFI_ROW_DY / 2 + r * WIFI_ROW_DY;
+                const float half = lv_font_get_line_height(f) * 0.5f;
+                const float w = fmaxf(80.0f, fminf(c.themed ? row_cap() : 400.0f, glass_w(y - half, y + half)));
+                lv_obj_set_style_text_font(row, f, 0);
+                lv_obj_set_width(row, (lv_coord_t)w);
+                lv_label_set_long_mode(row, isSel ? LV_LABEL_LONG_SCROLL_CIRCULAR : LV_LABEL_LONG_DOT);
+                lv_label_set_text(row, nm);
+                lv_obj_align(row, LV_ALIGN_CENTER, 0, y);
+                lv_obj_set_style_text_color(row, c.themed ? lv_color_hex(isSel ? c.selColor : c.itemColor)
+                                                          : (isSel ? C_WHITE : C_GREY), 0);
+                lv_obj_set_style_text_opa(row, c.themed ? (lv_opa_t)(isSel ? c.selOpa : c.itemOpa) : LV_OPA_COVER, 0);
+#if CUSTOM_HAS_SETTINGS
+                // Painted with its glow when it fits; a selected name too long for the row
+                // stays a plain label so it can still scroll and be read in full.
+                lv_point_t sz;
+                lv_txt_get_size(&sz, nm, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+                if (painted && (!isSel || (float)sz.x <= w)) {
+                    lv_obj_set_style_text_opa(row, LV_OPA_TRANSP, 0);
+                    settings_text::draw_item(nm, 233.0f, 233.0f + y,
+                                             lv_color_hex(isSel ? c.selColor : c.itemColor),
+                                             (lv_opa_t)(isSel ? c.selOpa : c.itemOpa),
+                                             isSel ? c.selGlow : c.itemGlow,
+                                             lv_color_hex(isSel ? c.selGlowColor : c.itemGlowColor), f, w);
+                }
+#endif
             } else {
                 lv_label_set_text(s_wifiRows[r], "");
             }
@@ -1471,11 +1586,13 @@ namespace {
         lv_obj_align(s_wifiHl, LV_ALIGN_CENTER, 0, -(WIFI_VISIBLE - 1) * WIFI_ROW_DY / 2 + hlRow * WIFI_ROW_DY);
         lv_label_set_text(s_wifiListHint, s_firstBootPrompt ? "Start by connecting to your local Wi-Fi"
                                                              : "turn to choose, push to select");
+        (void)painted;
     }
 
     void refresh_wifi_pass() {
         lv_label_set_text(s_passText, s_pass[0] ? s_pass : "(enter password)");
         lv_obj_set_style_text_font(s_passText, &lv_font_montserrat_26, 0);   // reading back what you typed matters
+        fit_fixed(s_passText, -70, 1, 320.0f);   // inside the glass, whichever chrome
         for (int k = 0; k < 7; ++k) {
             const int idx = s_wkbIdx - 3 + k;
             const bool hot = (k == 3);
@@ -1487,7 +1604,7 @@ namespace {
             else if (WKEYS[idx] == ' ') snprintf(c, sizeof(c), "SP");   // show space as "SP"
             else { c[0] = WKEYS[idx]; c[1] = 0; }
             lv_label_set_text(s_wkStrip[k], c);
-            lv_obj_set_style_text_color(s_wkStrip[k], hot ? C_WHITE : C_GREY, 0);
+            wifi_ink(s_wkStrip[k], hot ? C_WHITE : C_GREY, hot);
             // The strip already fades off both edges — it is a scroll, not a row, so it was
             // never showing the whole set and fewer visible at once costs nothing. Somebody
             // is picking one character at a time, so the one they are on is the only one
@@ -1506,7 +1623,7 @@ namespace {
         // so a longer key label later cannot bring this back.
         {
             constexpr int GAP = 18;      // clear space between neighbouring keys, px
-            constexpr int Y   = 20;      // the strip's line, unchanged
+            constexpr int Y   = WK_STRIP_Y;
             int w[7];
             for (int k = 0; k < 7; ++k) {
                 lv_point_t sz;
@@ -1952,7 +2069,9 @@ void settingsview::onPress() {
         else { app_shell::setCaptured(false); app_shell::openSwitcher(); return; }   // Back
         refresh_x();
     } else if (s_mode == MODE_WIFI_MENU) {
-        if (s_xSel == WM_JOIN) { diag::log("wifi: enter (open list)"); start_wifi_scan(); show_page(MODE_WIFI_LIST); }
+        // From Settings, so not the setup path, whatever an earlier abandoned first-boot
+        // visit left behind: themed, and no auto-locate on success.
+        if (s_xSel == WM_JOIN) { diag::log("wifi: enter (open list)"); s_firstBootPrompt = false; start_wifi_scan(); show_page(MODE_WIFI_LIST); }
         else if (s_xSel == WM_KNOWN) { load_known(); s_xSel = 0; s_xArm = -1; s_xMsg[0] = 0; show_page(MODE_WIFI_KNOWN); }
         else { app_shell::setCaptured(false); app_shell::openSwitcher(); }        // Back
     } else if (s_mode == MODE_WIFI_KNOWN) {
@@ -2799,6 +2918,7 @@ void settingsview::init() {
         lv_obj_set_style_text_color(wtitle, C_DIM, 0);
         lv_obj_set_style_text_font(wtitle, &lv_font_montserrat_20, 0);
         lv_obj_align(wtitle, LV_ALIGN_CENTER, 0, -122);   // below the persistent "SETTINGS" header
+        reg_hint(wtitle);   // a page title: stock chrome only, like every other page's
 
         s_wifiHl = lv_obj_create(s_wifiListPage);
         lv_obj_remove_style_all(s_wifiHl);
@@ -2823,6 +2943,9 @@ void settingsview::init() {
         lv_obj_set_style_text_color(s_wifiListHint, C_GREY, 0);
         lv_obj_set_style_text_font(s_wifiListHint, &lv_font_montserrat_14, 0);
         lv_obj_align(s_wifiListHint, LV_ALIGN_CENTER, 0, 150);
+        // Shown on the recovery path, where it carries the first-boot prompt; hidden under
+        // the theme like every other page's knob hint.
+        reg_hint(s_wifiListHint);
     }
 
     // --- WiFi: password entry (character strip, same as the city search) ---
@@ -2853,6 +2976,13 @@ void settingsview::init() {
         lv_obj_set_style_text_font(s_passText, &lv_font_montserrat_20, 0);
         lv_obj_align(s_passText, LV_ALIGN_CENTER, 0, -70);
 
+        s_wkBand = lv_obj_create(s_wifiPassPage);   // behind the strip; see style_wifi_pages()
+        lv_obj_remove_style_all(s_wkBand);
+        lv_obj_set_style_radius(s_wkBand, 36, 0);
+        lv_obj_set_style_bg_color(s_wkBand, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(s_wkBand, LV_OPA_60, 0);
+        lv_obj_clear_flag(s_wkBand, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(s_wkBand, LV_OBJ_FLAG_HIDDEN);
         for (int k = 0; k < 7; ++k) {
             s_wkStrip[k] = lv_label_create(s_wifiPassPage);
             lv_label_set_text(s_wkStrip[k], "");
@@ -3023,6 +3153,7 @@ void settingsview::destroy() {
     s_wifiPassHint = nullptr;
     s_wifiPassPage = nullptr;
     s_wifiPassTitle = nullptr;
+    s_wkBand = nullptr;
     s_wifiStatusHint = nullptr;
     s_wifiStatusLbl = nullptr;
     s_wifiStatusPage = nullptr;
@@ -3066,6 +3197,7 @@ lv_obj_t *settingsview::screen() { return s_screen; }
 void settingsview::openNoSdCardNotice(bool alsoNeedsWifi) {
     if (!s_screen) return;   // not built; see the note above this function
     s_pendingWifiSetup = alsoNeedsWifi;
+    s_noCardBoot = true;   // the WiFi pages stay stock for this boot; see mode_is_system_chrome()
     s_sel = ITEM_WIFI;
     show_page(MODE_NO_SDCARD);
 }
