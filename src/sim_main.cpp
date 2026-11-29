@@ -244,6 +244,54 @@ void host_wx_units_set(int) {}
 // Settings > Range. The real host persists to NVS and re-queries the feed; the sim just
 // holds the value and re-renders, which is enough to exercise the menu and the scope.
 static float s_simRangeKm = RANGE_KM_DEFAULT;
+// Settings > Radar / WiFi > Remembered / Assistant. In memory only, like the rest of these:
+// enough for the pages to render real copy and for the self-test to see a push land.
+static bool  s_simSweep = true, s_simAirports = true, s_simGround = false, s_simMil = false, s_simBig = false;
+static int   s_simTrail = 2, s_simMinAlt = 0, s_simMaxAc = 12, s_simRot = 0, s_simAlert = 2;
+static float s_simProx = 0.0f;
+bool  host_radar_sweep() { return s_simSweep; }            void host_radar_set_sweep(bool on, bool) { s_simSweep = on; }
+int   host_radar_trail() { return s_simTrail; }            void host_radar_set_trail(int n, bool) { s_simTrail = n < 0 ? 0 : n > 3 ? 3 : n; }
+int   host_radar_min_alt() { return s_simMinAlt; }         void host_radar_set_min_alt(int ft, bool) { s_simMinAlt = ft; }
+bool  host_radar_mil_only() { return s_simMil; }           void host_radar_set_mil_only(bool on, bool) { s_simMil = on; }
+bool  host_radar_big_text() { return s_simBig; }           void host_radar_set_big_text(bool on, uint32_t) { s_simBig = on; }   // the device reboots here
+int   host_radar_max_ac() { return s_simMaxAc; }           void host_radar_set_max_ac(int n, bool) { s_simMaxAc = n; }
+bool  host_radar_airports() { return s_simAirports; }      void host_radar_set_airports(bool on, bool) { s_simAirports = on; }
+bool  host_radar_hide_ground() { return s_simGround; }     void host_radar_set_hide_ground(bool on, bool) { s_simGround = on; }
+int   host_radar_rotation() { return s_simRot; }           void host_radar_set_rotation(int d, bool) { s_simRot = d; }
+int   host_alert_mode() { return s_simAlert; }             void host_alert_set_mode(int m, bool) { s_simAlert = m; }
+float host_alert_prox_km() { return s_simProx; }           void host_alert_set_prox_km(float km, bool) { s_simProx = km; }
+int   host_units() { return 1; }
+// Two remembered networks, the first of them "current", so the refusal path can be walked.
+static char s_simKnown[3][33] = { "HomeNet", "Workshop", "" };
+static int  s_simKnownN = 2;
+int host_wifi_known_names(char out[][33], int maxN) {
+    int m = 0;
+    for (int i = 0; i < s_simKnownN && m < maxN; ++i) memcpy(out[m++], s_simKnown[i], 33);
+    return m;
+}
+bool host_wifi_current_ssid(char *out, size_t n) { snprintf(out, n, "%s", "HomeNet"); return true; }
+int host_wifi_known_forget(const char *ssid) {
+    if (!ssid || !ssid[0]) return 1;
+    if (!strcmp(ssid, "HomeNet")) return 2;
+    for (int i = 0; i < s_simKnownN; ++i) if (!strcmp(s_simKnown[i], ssid)) {
+        for (int j = i; j + 1 < s_simKnownN; ++j) memcpy(s_simKnown[j], s_simKnown[j + 1], 33);
+        --s_simKnownN;
+        return 0;
+    }
+    return 1;
+}
+static int s_simVoice = 100, s_simDave = 0;
+int  host_assist_wake() { return 2; }                       // no detector in the simulator
+void host_assist_set_wake(bool) {}
+const char *host_assist_wake_word() { return ""; }
+int  host_assist_voice_vol() { return s_simVoice; }
+void host_assist_set_voice_vol(int v, bool) { s_simVoice = v < 5 ? 5 : v > 100 ? 100 : v; }
+int  host_dave_state() { return s_simDave; }
+bool host_dave_paired() { return s_simDave == 3; }
+const char *host_dave_error() { return "Dave lives on the device build"; }
+const char *host_dave_host() { return ""; }
+bool host_dave_pair() { return false; }
+void host_dave_forget() { s_simDave = 0; }
 float host_get_range_km() { return s_simRangeKm; }
 void  host_set_range_km(float km);   // defined below, once g_set/g_mockAcs are in scope
 #include <vector>
@@ -1423,7 +1471,8 @@ int main(int argc, char **argv) {
         // Navigation is made deterministic by the main menu's clamping: turning down
         // past the end parks on the last item (Back), so counting up from there hits a
         // known item regardless of whichever theme's "default selection" we started on.
-        // Menu order: Display Location Sound Units Range WiFi Design About Reset Back.
+        // Menu order: Display Location Sound Units Range Radar WiFi Assistant Theme About
+        // Reset Back.
         // Close the switcher overlay first. input_router checks browsing() BEFORE
         // captured(), so leaving the overlay up sends every turn to the app switcher
         // and Settings never sees it. The previous step deliberately left it open.
@@ -1434,7 +1483,7 @@ int main(int argc, char **argv) {
         printf("[selftest] Settings enter: app=%s captured=%d browsing=%d (expect 1, 0)\n",
                app_shell::name(), app_shell::captured(), app_shell::browsing());
         for (int i = 0; i < 15; ++i) { simknob::injectTurn(+1); pump(); }   // clamp on Back
-        for (int i = 0; i < 5;  ++i) { simknob::injectTurn(-1); pump(); }   // Back -> Range
+        for (int i = 0; i < 7;  ++i) { simknob::injectTurn(-1); pump(); }   // Back -> Range
         const float before = host_get_range_km();
         press();                                   // open the Range page
         press();                                   // push the value item: cycle one step
@@ -1469,6 +1518,65 @@ int main(int argc, char **argv) {
             app_shell::setCaptured(false);
         }
 
+        // Every setting on the Orb itself (2026-11-29): Settings > Radar, WiFi > Remembered and
+        // Assistant. One push on a Radar row changes that setting through the same host_*
+        // the web page calls; the current network cannot be forgotten and the page says why;
+        // another can be, after a second push. Driven through onTurn/onPress, as Night is.
+        {
+            auto openItem = [&](int fromTop) {
+                app_shell::setCaptured(false);
+                if (app_shell::browsing()) press();
+                settle();
+                app_shell::selectApp(app_shell::APP_SETTINGS); pump();
+                settingsview::onEnter(); pump();
+                for (int i = 0; i < 15; ++i) settingsview::onTurn(-1);   // clamp on Display
+                for (int i = 0; i < fromTop; ++i) settingsview::onTurn(+1);
+                settingsview::onPress(); pump();
+            };
+            openItem(5);                                                // Radar
+            const char *r0 = settingsview::listRowText(0);
+            const bool sw0 = host_radar_sweep();
+            const int  tr0 = host_radar_trail();
+            settingsview::onPress();                                    // Sweep: toggle
+            settingsview::onTurn(+1); settingsview::onPress();          // Trails: next
+            int rows = 0; while (settingsview::listRowText(rows)) ++rows;
+            const bool radarOk = r0 && !strncmp(r0, "Sweep", 5) && host_radar_sweep() != sw0
+                              && host_radar_trail() == (tr0 + 1) % 4 && rows == 12;
+            printf("[selftest] Settings>Radar: rows=%d sweep %d->%d trail %d->%d: %s\n", rows, sw0,
+                   host_radar_sweep(), tr0, host_radar_trail(), radarOk ? "PASS" : "FAIL");
+            host_radar_set_sweep(sw0, false); host_radar_set_trail(tr0, false);
+
+            openItem(6);                                                // WiFi -> its menu
+            settingsview::onTurn(+1); settingsview::onPress(); pump();  // Remembered
+            const char *k0 = settingsview::listRowText(0);
+            const bool marked = k0 && strstr(k0, "(on now)");
+            settingsview::onPress();                                    // the current one
+            char refuse[80] = "";                                        // copied: the label's text is replaced by the next push
+            if (const char *n = settingsview::listNoteText()) snprintf(refuse, sizeof(refuse), "%s", n);
+            const bool refused = strstr(refuse, "Join another") != nullptr;
+            settingsview::onTurn(+1); settingsview::onPress();          // arm Workshop
+            const char *armed = settingsview::listRowText(1);
+            const bool armOk = armed && !strncmp(armed, "Forget", 6);
+            settingsview::onPress();                                    // forget it
+            int left = 0; while (settingsview::listRowText(left)) ++left;   // names + Back
+            const bool wifiOk = marked && refused && armOk && left == 2;
+            printf("[selftest] Settings>WiFi>Remembered: marked=%d refused=\"%s\" armed=%d rows after=%d: %s\n",
+                   (int)marked, refuse, (int)armOk, left, wifiOk ? "PASS" : "FAIL");
+
+            openItem(7);                                                // Assistant
+            const char *a2 = settingsview::listRowText(2);
+            settingsview::onTurn(+1); settingsview::onPress(); pump();  // Voice level -> slider
+            const int v0 = host_assist_voice_vol();
+            settingsview::onTurn(-1); settingsview::onTurn(-1);
+            const int v1 = host_assist_voice_vol();
+            settingsview::onPress(); pump();                            // save, out to the switcher
+            const bool asOk = a2 && !strncmp(a2, "Dave", 4) && v1 == v0 - 20;
+            printf("[selftest] Settings>Assistant: dave row \"%s\" voice %d->%d: %s\n",
+                   a2 ? a2 : "(none)", v0, v1, asOk ? "PASS" : "FAIL");
+            host_assist_set_voice_vol(v0, false);
+            app_shell::setCaptured(false);
+        }
+
         // Settings > Theme: one push opens the picker and ONLY opens it. Zion, 2026-09-16,
         // on a freshly synced Orb: "went to theme, there was nothing, it immediately said
         // restarting with the new theme". Two things are asserted: a single press from the
@@ -1482,7 +1590,7 @@ int main(int argc, char **argv) {
             app_shell::selectApp(app_shell::APP_SETTINGS); pump();
             settingsview::onEnter(); pump();
             for (int i = 0; i < 15; ++i) { simknob::injectTurn(-1); pump(); }   // clamp on Display
-            for (int i = 0; i < 6;  ++i) { simknob::injectTurn(+1); pump(); }   // Display -> Theme
+            for (int i = 0; i < 8;  ++i) { simknob::injectTurn(+1); pump(); }   // Display -> Theme
             press();                                                              // open the picker
             settle();
             int rows = 0, blank = 0;
@@ -2586,9 +2694,9 @@ int main(int argc, char **argv) {
                 app_shell::selectApp(app_shell::APP_SETTINGS);
                 setStep = 1; setAt = now;
             } else if (setStep == 1 && now - setAt > 1200) {
-                // All the way to the bottom of the ten-row list, which is where every row
+                // All the way to the bottom of the twelve-row list, which is where every row
                 // above the last two used to pile up.
-                for (int q = 0; q < 12; ++q) input_router::dispatch(1, false);
+                for (int q = 0; q < 14; ++q) input_router::dispatch(1, false);
                 setStep = 2; setAt = now;
             } else if (setStep == 2 && now - setAt > 600) {
                 char path[300]; snprintf(path, sizeof(path), "%s-bottom.bmp", setShot);
@@ -2604,6 +2712,36 @@ int main(int argc, char **argv) {
                 setStep = 4; setAt = now;
             } else if (setStep == 4 && now - setAt > 800) {
                 char path[300]; snprintf(path, sizeof(path), "%s-themes.bmp", setShot);
+                sim_save_frame(path);
+                // Then the shared list page in each of its looks: Radar and Assistant are
+                // themed, WiFi > Remembered is setup chrome. Straight through Settings' own
+                // handlers, since the knob is no longer captured after the picker.
+                settingsview::onEnter();
+                for (int q = 0; q < 15; ++q) settingsview::onTurn(-1);
+                for (int q = 0; q < 5; ++q)  settingsview::onTurn(+1);   // Radar
+                settingsview::onPress();
+                for (int q = 0; q < 4; ++q)  settingsview::onTurn(+1);   // into the middle rows
+                setStep = 5; setAt = now;
+            } else if (setStep == 5 && now - setAt > 500) {
+                char path[300]; snprintf(path, sizeof(path), "%s-radar.bmp", setShot);
+                sim_save_frame(path);
+                settingsview::onEnter();
+                for (int q = 0; q < 15; ++q) settingsview::onTurn(-1);
+                for (int q = 0; q < 6; ++q)  settingsview::onTurn(+1);   // WiFi
+                settingsview::onPress();
+                settingsview::onTurn(+1); settingsview::onPress();       // Remembered
+                settingsview::onPress();                                 // the current one: refused
+                setStep = 6; setAt = now;
+            } else if (setStep == 6 && now - setAt > 500) {
+                char path[300]; snprintf(path, sizeof(path), "%s-remembered.bmp", setShot);
+                sim_save_frame(path);
+                settingsview::onEnter();
+                for (int q = 0; q < 15; ++q) settingsview::onTurn(-1);
+                for (int q = 0; q < 7; ++q)  settingsview::onTurn(+1);   // Assistant
+                settingsview::onPress();
+                setStep = 7; setAt = now;
+            } else if (setStep == 7 && now - setAt > 500) {
+                char path[300]; snprintf(path, sizeof(path), "%s-assistant.bmp", setShot);
                 sim_save_frame(path);
                 run = false;
             }

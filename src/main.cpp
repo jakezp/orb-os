@@ -1997,6 +1997,36 @@ int host_wifi_known_forget(const char *ssid) {
     return 0;
 }
 
+// The network the Orb is on right now, by name; false when it is not associated. For
+// Settings > WiFi > Remembered, which marks the current one and cannot forget it.
+bool host_wifi_current_ssid(char *out, size_t n) {
+    if (n) out[0] = '\0';
+    if (WiFi.status() != WL_CONNECTED) return false;
+    snprintf(out, n, "%s", WiFi.SSID().c_str());
+    return out[0] != '\0';
+}
+
+// ---- Settings > Assistant: the wake word, the voice level and the link to Dave -----------
+// Device-only modules, reached through these so settings_view.cpp builds for the simulator,
+// which stubs them in sim_main.cpp. Settings calls them from loop() on core 1.
+int  host_assist_wake() {               // 0 off, 1 on, 2 the detector is not running
+    if (!assistant::wakeAvailable()) return 2;
+    return assistant::wakeOn() ? 1 : 0;
+}
+void host_assist_set_wake(bool on)      { assistant::setWake(on); }
+const char *host_assist_wake_word()     { return assistant::wakeWord(); }
+int  host_assist_voice_vol()            { return assistant::voiceVolume(); }
+void host_assist_set_voice_vol(int v, bool save) { assistant::setVoiceVolume(v, save); }
+int  host_dave_state()                  { return (int)dave_link::state(); }   // dave_link::State order
+bool host_dave_paired()                 { return dave_link::paired(); }
+const char *host_dave_error()           { return dave_link::lastError(); }
+const char *host_dave_host() {          // "" until Bonjour (or /dave/host) has found it
+    const char *h = dave_link::host();
+    return (h && h[0] != ':') ? h : "";
+}
+bool host_dave_pair()                   { return dave_link::startPairing("Orb"); }
+void host_dave_forget()                 { dave_link::forget(); }
+
 // All of them, for the web WiFi reset. (Settings > Reset clears the whole namespace anyway.)
 static void wifi_known_clear() {
     KnownLock lock;
@@ -2671,25 +2701,37 @@ static void handleVol() {
     g_web.send(200, "text/plain", "ok");
 }
 
+// Alert triggers: one path for /alerts and Settings > Radar. The three values are saved
+// together, as the web page always has, so "save" means the same thing from either side.
+int   host_alert_mode()    { return g_alertMode; }
+float host_alert_prox_km() { return g_proximityKm; }
+void host_alert_save() {
+    Preferences p;
+    p.begin("capsuleradar", false);
+    p.putInt("alertmode", g_alertMode);
+    p.putFloat("proxkm", g_proximityKm);
+    p.putBool("sndSpecial", g_specialAlert);
+    p.end();
+}
+void host_alert_set_mode(int mode, bool save) {   // 0 off, 1 emergencies, 2 new + emergencies (live)
+    g_alertMode = constrain(mode, 0, 2);
+    if (save) host_alert_save();
+}
+void host_alert_set_prox_km(float km, bool save) {   // proximity alert radius, km (0 = off)
+    g_proximityKm = km < 0.0f ? 0.0f : km;
+    g_requeryKm = queryRadiusKm();                 // the query must cover the new alert circle
+    g_requery = true;
+    if (save) host_alert_save();
+}
+
 static void handleAlerts() {   // what triggers the alert sound (live)
-    if (g_web.hasArg("mode")) g_alertMode   = constrain((int)g_web.arg("mode").toInt(), 0, 2);
+    if (g_web.hasArg("mode")) host_alert_set_mode((int)g_web.arg("mode").toInt(), false);
     if (g_web.hasArg("special")) {                     // the special-aircraft alert on/off
         g_specialAlert = g_web.arg("special").toInt() != 0;
         if (!g_specialAlert) special_banner_hide();
     }
-    if (g_web.hasArg("prox")) {
-        g_proximityKm = g_web.arg("prox").toFloat();   // km (0 = off)
-        g_requeryKm = queryRadiusKm();                 // the query must cover the new alert circle
-        g_requery = true;
-    }
-    if (g_web.hasArg("save")) {
-        Preferences p;
-        p.begin("capsuleradar", false);
-        p.putInt("alertmode", g_alertMode);
-        p.putFloat("proxkm", g_proximityKm);
-        p.putBool("sndSpecial", g_specialAlert);
-        p.end();
-    }
+    if (g_web.hasArg("prox")) host_alert_set_prox_km(g_web.arg("prox").toFloat(), false);
+    if (g_web.hasArg("save")) host_alert_save();
     if (g_web.hasArg("special_test")) special_test(g_web.arg("special_test").toInt() != 0);
     g_web.send(200, "text/plain", "ok");
 }
@@ -2774,128 +2816,117 @@ static void handleUnits() {   // measurement units preset (live re-render)
     g_web.send(200, "text/plain", "ok");
 }
 
+// ---- Flight Tracker options: ONE apply-and-save path each ----------------------------
+//
+// The web page (/sweep, /trail, ...) and Settings > Radar both change these, so both call
+// the functions below rather than each carrying its own copy of the apply + NVS write
+// (CLAUDE.md rule 6). Every caller is on core 1 (loop(): the web server and Settings), where
+// touching radar:: and LVGL is safe. `save` false applies live only, as the web's preview does.
+static void radar_save_bool(const char *key, bool v) { Preferences p; p.begin("capsuleradar", false); p.putBool(key, v); p.end(); }
+static void radar_save_int(const char *key, int v)   { Preferences p; p.begin("capsuleradar", false); p.putInt(key, v);  p.end(); }
+
+bool host_radar_sweep() { return g_showSweep; }
+void host_radar_set_sweep(bool on, bool save) {        // the rotating sweep line (live)
+    g_showSweep = on;
+    radar::setSweepEnabled(g_showSweep);
+    if (save) radar_save_bool("sweep", g_showSweep);
+}
+int  host_radar_trail() { return g_trailLen; }
+void host_radar_set_trail(int len, bool save) {        // trail length 0 off / 1 short / 2 medium / 3 long (live)
+    g_trailLen = constrain(len, 0, 3);
+    radar::setTrailLength(g_trailLen);
+    if (save) radar_save_int("traillen", g_trailLen);
+}
+int  host_radar_min_alt() { return g_minAltFt; }
+void host_radar_set_min_alt(int ft, bool save) {       // minimum-altitude filter, ft (from the next poll)
+    g_minAltFt = constrain(ft, 0, 60000);
+    g_adsb.setMinAltFt((float)g_minAltFt);
+    if (save) radar_save_int("minalt", g_minAltFt);
+}
+bool host_radar_mil_only() { return g_milOnly; }
+void host_radar_set_mil_only(bool on, bool save) {     // military-only filter (from the next poll)
+    g_milOnly = on;
+    g_adsb.setMilitaryOnly(g_milOnly);
+    if (save) radar_save_bool("milonly", g_milOnly);
+}
+bool host_radar_big_text() { return g_bigText; }
+// Large text is baked into the fonts when the UI is built, so this always saves and always
+// restarts; `delayMs` is how long the caller needs first (the web reply, a notice on screen).
+void host_radar_set_big_text(bool on, uint32_t delayMs) {
+    g_bigText = on;
+    radar_save_bool("bigtext", g_bigText);
+    g_rebootAtMs = millis() + delayMs;
+}
+int  host_radar_max_ac() { return g_maxAc; }
+void host_radar_set_max_ac(int n, bool save) {         // most aircraft drawn on the scope (live)
+    g_maxAc = constrain(n, 1, ADSB_MAX_AIRCRAFT);
+    radar::setMaxOnScreen(g_maxAc);
+    if (save) radar_save_int("maxac", g_maxAc);
+}
+bool host_radar_airports() { return g_showAirports; }
+void host_radar_set_airports(bool on, bool save) {     // airport markers (live)
+    g_showAirports = on;
+    radar::setAirportsEnabled(g_showAirports);
+    if (save) radar_save_bool("airports", g_showAirports);
+}
+bool host_radar_hide_ground() { return g_hideGround; }
+void host_radar_set_hide_ground(bool on, bool save) {  // skip on-ground aircraft (from the next poll)
+    g_hideGround = on;
+    g_adsb.setHideGround(g_hideGround);
+    if (save) radar_save_bool("hideground", g_hideGround);
+}
+int  host_radar_rotation() { return g_rotation; }
+void host_radar_set_rotation(int deg, bool save) {     // clockwise display rotation (live)
+    g_rotation = constrain(deg, 0, 359);
+    display::setRotation((uint16_t)g_rotation);
+    g_rotation = display::rotation();
+    if (save) radar_save_int("rotDeg", g_rotation);
+}
+// The distance unit the web page offers the proximity steps in: 0 nm, 1 km, 2 mi (g_units).
+int  host_units() { return g_units; }
+
 static void handleSweep() {   // show/hide the rotating sweep line (live)
-    if (g_web.hasArg("v")) {
-        g_showSweep = g_web.arg("v").toInt() != 0;
-        radar::setSweepEnabled(g_showSweep);          // loop()/core 1: safe to touch LVGL
-        if (g_web.hasArg("save")) {
-            Preferences p;
-            p.begin("capsuleradar", false);
-            p.putBool("sweep", g_showSweep);
-            p.end();
-        }
-    }
+    if (g_web.hasArg("v")) host_radar_set_sweep(g_web.arg("v").toInt() != 0, g_web.hasArg("save"));
     g_web.send(200, "text/plain", "ok");
 }
 
 static void handleTrail() {   // aircraft trail length 0/1/2/3 (live)
-    if (g_web.hasArg("v")) {
-        g_trailLen = constrain((int)g_web.arg("v").toInt(), 0, 3);
-        radar::setTrailLength(g_trailLen);
-        if (g_web.hasArg("save")) {
-            Preferences p;
-            p.begin("capsuleradar", false);
-            p.putInt("traillen", g_trailLen);
-            p.end();
-        }
-    }
+    if (g_web.hasArg("v")) host_radar_set_trail((int)g_web.arg("v").toInt(), g_web.hasArg("save"));
     g_web.send(200, "text/plain", "ok");
 }
 
 static void handleAltMin() {   // minimum-altitude feed filter, ft (applies from the next poll)
-    if (g_web.hasArg("v")) {
-        g_minAltFt = constrain((int)g_web.arg("v").toInt(), 0, 60000);
-        g_adsb.setMinAltFt((float)g_minAltFt);
-        if (g_web.hasArg("save")) {
-            Preferences p;
-            p.begin("capsuleradar", false);
-            p.putInt("minalt", g_minAltFt);
-            p.end();
-        }
-    }
+    if (g_web.hasArg("v")) host_radar_set_min_alt((int)g_web.arg("v").toInt(), g_web.hasArg("save"));
     g_web.send(200, "text/plain", "ok");
 }
 
 static void handleMilOnly() {   // military-only feed filter (applies from the next poll)
-    if (g_web.hasArg("v")) {
-        g_milOnly = g_web.arg("v").toInt() != 0;
-        g_adsb.setMilitaryOnly(g_milOnly);
-        if (g_web.hasArg("save")) {
-            Preferences p;
-            p.begin("capsuleradar", false);
-            p.putBool("milonly", g_milOnly);
-            p.end();
-        }
-    }
+    if (g_web.hasArg("v")) host_radar_set_mil_only(g_web.arg("v").toInt() != 0, g_web.hasArg("save"));
     g_web.send(200, "text/plain", "ok");
 }
 
-static void handleBigText() {   // accessibility: large fonts. Fonts are baked at UI creation,
-    if (g_web.hasArg("v")) {    // so persist the flag and reboot cleanly to apply it.
-        g_bigText = g_web.arg("v").toInt() != 0;
-        Preferences p;
-        p.begin("capsuleradar", false);
-        p.putBool("bigtext", g_bigText);
-        p.end();
-        g_rebootAtMs = millis() + 1200;   // let this response reach the browser first
-    }
+static void handleBigText() {   // accessibility: large fonts; saved, then a clean reboot applies it
+    if (g_web.hasArg("v")) host_radar_set_big_text(g_web.arg("v").toInt() != 0, 1200);   // let this response reach the browser first
     g_web.send(200, "text/plain", "ok");
 }
 
 static void handleMaxAc() {   // max aircraft drawn on the scope (live)
-    if (g_web.hasArg("v")) {
-        g_maxAc = constrain((int)g_web.arg("v").toInt(), 1, ADSB_MAX_AIRCRAFT);
-        radar::setMaxOnScreen(g_maxAc);
-        if (g_web.hasArg("save")) {
-            Preferences p;
-            p.begin("capsuleradar", false);
-            p.putInt("maxac", g_maxAc);
-            p.end();
-        }
-    }
+    if (g_web.hasArg("v")) host_radar_set_max_ac((int)g_web.arg("v").toInt(), g_web.hasArg("save"));
     g_web.send(200, "text/plain", "ok");
 }
 
 static void handleAirports() {   // show/hide airport markers (live)
-    if (g_web.hasArg("v")) {
-        g_showAirports = g_web.arg("v").toInt() != 0;
-        radar::setAirportsEnabled(g_showAirports);
-        if (g_web.hasArg("save")) {
-            Preferences p;
-            p.begin("capsuleradar", false);
-            p.putBool("airports", g_showAirports);
-            p.end();
-        }
-    }
+    if (g_web.hasArg("v")) host_radar_set_airports(g_web.arg("v").toInt() != 0, g_web.hasArg("save"));
     g_web.send(200, "text/plain", "ok");
 }
 
 static void handleGround() {   // hide/show on-ground aircraft (applies from the next feed poll)
-    if (g_web.hasArg("v")) {
-        g_hideGround = g_web.arg("v").toInt() != 0;
-        g_adsb.setHideGround(g_hideGround);
-        if (g_web.hasArg("save")) {
-            Preferences p;
-            p.begin("capsuleradar", false);
-            p.putBool("hideground", g_hideGround);
-            p.end();
-        }
-    }
+    if (g_web.hasArg("v")) host_radar_set_hide_ground(g_web.arg("v").toInt() != 0, g_web.hasArg("save"));
     g_web.send(200, "text/plain", "ok");
 }
 
 static void handleRotate() {   // arbitrary clockwise display rotation, applied live
-    if (g_web.hasArg("v")) {
-        g_rotation = constrain((int)g_web.arg("v").toInt(), 0, 359);
-        display::setRotation((uint16_t)g_rotation);
-        g_rotation = display::rotation();
-        if (g_web.hasArg("save")) {
-            Preferences p;
-            p.begin("capsuleradar", false);
-            p.putInt("rotDeg", g_rotation);
-            p.end();
-        }
-    }
+    if (g_web.hasArg("v")) host_radar_set_rotation((int)g_web.arg("v").toInt(), g_web.hasArg("save"));
     g_web.send(200, "text/plain", "ok");
 }
 

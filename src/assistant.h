@@ -32,6 +32,11 @@ namespace assistant {
     void setWake(bool on);
     bool wakeOn();
     const char *wakeWord();   // what to say, e.g. "Hey Jarvis"
+    bool wakeAvailable();     // the detector is running (false: setWake has nothing to switch)
+    // The spoken answers' own volume, 5..100 (NVS "avol"). The write to flash is deferred to
+    // tick() in loop(), the same path a turn during an answer takes.
+    int  voiceVolume();
+    void setVoiceVolume(int pct, bool save);
     bool wakeSelfTest(char *json, size_t cap);   // a recorded "Hey Jarvis" straight into the detector
     void pauseWake(bool on);  // hold the listener off the microphone (diagnostics)
     void setWakeGain(int g);  // software gain on the wake word's audio (1..32), saved
