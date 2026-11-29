@@ -53,4 +53,9 @@ namespace assistant {
     uint32_t    version();              // bumps whenever anything on screen should change
     // Copies of the question, the answer and the status line (ASCII, ready to draw).
     void texts(char *q, size_t qCap, char *a, size_t aCap, char *status, size_t sCap);
+#if !defined(ARDUINO)
+    // Simulator only: which stage the stand-in shows (0 error, 1 idle, 2 listening,
+    // 3 answered, 4 unpaired), so --pagesshot can photograph each look of the screen.
+    void simDemo(int which);
+#endif
 }

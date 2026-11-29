@@ -33,6 +33,7 @@
 #include "ticker_view.h"
 #include "ticker.h"
 #include "assistant_view.h"
+#include "assistant.h"
 #include "pet_store.h"     // the Pet: same state and rules as the device, kept in memory here
 #include "pet_view.h"
 #include "app_shell.h"
@@ -1082,6 +1083,12 @@ int main(int argc, char **argv) {
     // it appears there because rows more than a quarter turn away were CLAMPED onto the top
     // of the dial instead of being dropped, so five of them drew on the same pixel.
     const char *setShot    = (argc >= 3 && strcmp(argv[1], "--settingsshot") == 0) ? argv[2] : NULL;
+    // --pagesshot <prefix> walks every Settings page that carries text a theme can crowd
+    // (Display's night rows, Sound, the shared list page in each of its menus and messages,
+    // the WiFi list, password strip and status, the first-boot path) plus the Assistant app
+    // in each of its stages, one capture each. Text running past the glass only shows on
+    // the page with the longest string, and most of these are three presses deep.
+    const char *pagesShot  = (argc >= 3 && strcmp(argv[1], "--pagesshot") == 0) ? argv[2] : NULL;
     // --newsshot is headless but drives the KNOB, so it needs the full app lineup that only
     // interactive mode registers. It is the one capture that walks the shell rather than
     // putting a single screen up directly.
@@ -2683,6 +2690,85 @@ int main(int argc, char **argv) {
             } else if (wxStep == 2 && now - wxAt > 1200) {
                 char path[300]; snprintf(path, sizeof(path), "%s-b.bmp", wxShot);
                 sim_save_frame(path);
+                run = false;
+            }
+        }
+
+        if (pagesShot) {
+            static bool pagesDone = false;
+            if (!pagesDone && now - start > 2500) {
+                pagesDone = true;
+                auto pump = [](int ms) {
+                    for (int t = 0; t < ms; t += 40) { SDL_Delay(4); lv_tick_inc(40); lv_timer_handler(); }
+                    lv_refr_now(NULL);
+                };
+                auto snap = [&](const char *name) {
+                    pump(200);
+                    char path[300]; snprintf(path, sizeof(path), "%s-%s.bmp", pagesShot, name);
+                    sim_save_frame(path);
+                };
+                auto open = [&](int item) {   // Settings > item, from the top of the menu
+                    settingsview::onEnter();
+                    for (int q = 0; q < 15; ++q) settingsview::onTurn(-1);
+                    for (int q = 0; q < item; ++q) settingsview::onTurn(+1);
+                    settingsview::onPress();
+                };
+                auto turn = [](int n) { for (int q = 0; q < (n < 0 ? -n : n); ++q) settingsview::onTurn(n < 0 ? -1 : 1); };
+                app_shell::selectApp(app_shell::APP_SETTINGS);
+                app_shell::setCaptured(true);
+                pump(600);
+                snap("menu");
+                open(0); turn(1);  snap("display-night");
+                turn(2);           snap("display-until");
+                open(1);           snap("location");
+                open(2); turn(4);  snap("sound-audio");
+                turn(-3);          snap("sound-special");
+                open(3);           snap("units");
+                open(5); turn(7); settingsview::onPress(); settingsview::onPress();
+                                   snap("radar-alerts");
+                turn(3); settingsview::onPress();
+                                   snap("radar-armed");
+                open(6);           snap("wifi-menu");
+                turn(1); settingsview::onPress();
+                                   snap("remembered");
+                settingsview::onPress();
+                                   snap("remembered-msg");
+                open(6); settingsview::onPress(); pump(1200);
+                                   snap("wifi-list");
+                turn(3);           snap("wifi-list-long");
+                turn(-3); settingsview::onPress(); pump(300);
+                                   snap("password");
+                turn(7); settingsview::onPress(); turn(-1); settingsview::onPress();
+                                   snap("password-typed");
+                turn(-60); turn(-2);
+                                   snap("password-ok");
+                settingsview::onPress();
+                                   snap("wifi-status");
+                open(7);           snap("assistant");
+                turn(4); settingsview::onPress();
+                                   snap("assistant-msg");
+                // The recovery path: must stay stock white on black whatever the theme.
+                settingsview::openWifiSetupPrompt();
+                                   snap("firstboot");
+                settingsview::onPress(); pump(1200);
+                                   snap("firstboot-list");
+                settingsview::onPress(); pump(300);
+                                   snap("firstboot-password");
+                // Fresh Settings visit after the setup path: the theme comes back.
+                open(6); settingsview::onPress(); pump(1200);
+                                   snap("wifi-list-after");
+                // The Assistant app, in each stage the stand-in can show.
+                app_shell::setCaptured(false);
+                for (int st = 0; st < 5; ++st) {
+                    assistant::simDemo(st);
+                    app_shell::selectApp(app_shell::APP_ASSISTANT);
+                    pump(400);
+                    static const char *N[] = { "assist-app-error", "assist-app-idle", "assist-app-listening",
+                                               "assist-app-answered", "assist-app-unpaired" };
+                    snap(N[st]);
+                    app_shell::selectApp(app_shell::APP_SETTINGS);
+                    pump(100);
+                }
                 run = false;
             }
         }

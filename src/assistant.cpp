@@ -553,7 +553,13 @@ void assistant::texts(char *q, size_t qn, char *a, size_t an, char *st, size_t s
 
 #else   // the simulator: a screen that explains itself
 
-namespace { uint32_t s_v = 1; }
+namespace {
+uint32_t s_v = 1;
+// simDemo(): which stage the stand-in shows, so the simulator can photograph every look the
+// screen has. 0 is the stand-in's own default (Error, explaining itself).
+int s_demo = 0;
+}
+void assistant::simDemo(int which) { s_demo = which; ++s_v; }
 void assistant::begin() {}
 bool assistant::wakeSelfTest(char *json, size_t cap) { if (cap) json[0] = 0; return false; }
 void assistant::setWakeGain(int) {}
@@ -572,14 +578,35 @@ void assistant::open() { ++s_v; }
 void assistant::close() {}
 void assistant::press() {}
 void assistant::turn(int) {}
-assistant::Stage assistant::stage() { return Stage::Error; }
-int assistant::level() { return 0; }
+assistant::Stage assistant::stage() {
+    switch (s_demo) {
+    case 1:  return Stage::Idle;
+    case 2:  return Stage::Listening;
+    case 3:  return Stage::Answered;
+    case 4:  return Stage::Unpaired;
+    default: return Stage::Error;
+    }
+}
+int assistant::level() { return s_demo == 2 ? 70 : 0; }
 const char *assistant::providerName() { return "Gemini"; }
 uint32_t assistant::version() { return s_v; }
 void assistant::texts(char *q, size_t qn, char *a, size_t an, char *st, size_t sn) {
     if (qn) q[0] = 0;
     if (an) a[0] = 0;
-    snprintf(st, sn, "%s", "The Assistant talks to Dave on the Orb itself.");
+    switch (s_demo) {
+    case 1: snprintf(st, sn, "%s", "Ready"); break;
+    case 2: snprintf(st, sn, "%s", "Listening..."); break;
+    case 3:
+        snprintf(q, qn, "%s", "How far away is the Moon tonight, and is it waxing or waning?");
+        snprintf(a, an, "%s", "Tonight the Moon is about 384,000 kilometres away, a little closer than "
+                              "average. It is waxing: a little more of it is lit each night until the "
+                              "full Moon at the end of the week, when it rises around sunset and stays "
+                              "up all night. Look for it low in the east after dark.");
+        snprintf(st, sn, "%s", "Gemini answered");
+        break;
+    case 4: snprintf(st, sn, "%s", "Not paired with Dave yet"); break;
+    default: snprintf(st, sn, "%s", "The Assistant talks to Dave on the Orb itself."); break;
+    }
 }
 
 #endif
