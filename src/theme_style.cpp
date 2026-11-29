@@ -51,6 +51,7 @@ Weather  s_weather;
 Ticker   s_ticker;
 Menu     s_menu;
 Settings s_settings;
+Assistant s_assistant;
 Intel    s_intel;
 Splash   s_splash;
 Apps     s_apps;
@@ -241,6 +242,7 @@ void seed_defaults() {
     s_splash = Splash{};
 
     s_settings = Settings{};
+    s_assistant = Assistant{};
     s_settings.wheelR = CUSTOM_SETTINGS_WHEEL_R;
     s_settings.wheelRx = CUSTOM_SETTINGS_WHEEL_RX;
     s_settings.wheelStepDeg = CUSTOM_SETTINGS_WHEEL_STEPDEG;
@@ -975,6 +977,20 @@ void load() {
         }
     }
     {
+        // THEME_CAPS 60. The Assistant's layout. Clamped to the glass: these place a ring and
+        // text lines, and a position off the screen is a screen with nothing on it.
+        JsonDocument doc;
+        if (read_style_json(slug, "assistant_style.json", doc)) {
+            Assistant &a = s_assistant;
+            if (doc["ringY"].is<int>())        a.ringY       = clampi(doc["ringY"].as<int>(), -200, 200);
+            if (doc["ringBase"].is<int>())     a.ringBase    = clampi(doc["ringBase"].as<int>(), 24, 300);
+            if (doc["ringWidth"].is<int>())    a.ringWidth   = clampi(doc["ringWidth"].as<int>(), 0, 16);
+            if (doc["providerShow"].is<bool>()) a.providerShow = doc["providerShow"].as<bool>();
+            if (doc["statusY"].is<int>())      a.statusY     = clampi(doc["statusY"].as<int>(), -200, 200);
+            if (doc["questionTop"].is<int>())  a.questionTop = clampi(doc["questionTop"].as<int>(), -200, 200);
+        }
+    }
+    {
         JsonDocument doc;
         if (read_style_json(slug, "settings_style.json", doc)) {
             if (doc["wheelR"].is<float>()) s_settings.wheelR = doc["wheelR"].as<float>();
@@ -1317,6 +1333,7 @@ const Weather &weather() { return s_weather; }
 const Ticker  &ticker()  { return s_ticker;  }
 const Menu &menu() { return s_menu; }
 const Settings &settings() { return s_settings; }
+const Assistant &assistant() { return s_assistant; }
 const Intel &intel() { return s_intel; }
 const Pet &pet() { return pet_ref(); }
 const Splash &splash() { return s_splash; }

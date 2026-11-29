@@ -2,6 +2,7 @@
 #include "assistant.h"
 #include "glass_text.h"        // how wide a line may be at its height on the round glass
 #include "settings_sprite.h"   // the theme's Settings plate and glass, borrowed; see below
+#include "plate_sprite.h"      // the Assistant's own plate and glass, THEME_CAPS 60
 #include "theme_style.h"       // the theme's Settings inks
 #include "theme_font.h"        // the theme's Settings faces
 #include <math.h>
@@ -22,6 +23,12 @@
 // screen is up: taken in onEnter, handed back in onExit (docs/memory.md). The hold is the
 // sprite module's own bookkeeping, so neither screen can free pixels the other is showing.
 //
+// THEME_CAPS 60: a theme may now dress this screen itself, with assistant_plate.png behind,
+// assistant_overlay.png in front and assistant_style.json placing the ring and the lines.
+// Each layer falls back on its own to the Settings one it borrowed before, so a theme that
+// ships only a plate keeps the Settings glass, and a theme that ships nothing looks exactly as
+// it did. The positions below are the compiled defaults of theme_style::Assistant.
+//
 // Every line keeps inside the glass at its own height (glass_text), on the shorter radius
 // when a plate paints a bezel: the old fixed 340 and 360 px boxes ran the answer's last lines
 // off the round screen, and the provider sat 40 px from the top, under any theme's bezel.
@@ -41,12 +48,17 @@ int         s_answerLines = 1;
 lv_coord_t  s_statusW = 200, s_questionW = 200, s_answerW = 200;
 
 // Layout, in px from the screen centre. The ring and the provider inside it at the top, then
-// the status line, one line of the question, the answer, and the hint at the foot.
-constexpr int RING_Y      = -112;
-constexpr int RING_BASE   = 84;     // diameter at rest
-constexpr int STATUS_Y    = -36;    // centre of the status line(s)
-constexpr int QUESTION_TOP = -8;    // top of the question line
+// the status line, one line of the question, the answer, and the hint at the foot. The first
+// four are the design's (theme_style::Assistant); the defaults are what this screen always used.
+int ring_y()       { return theme_style::assistant().ringY; }
+int ring_base()    { return theme_style::assistant().ringBase; }
+int status_y()     { return theme_style::assistant().statusY; }
+int question_top() { return theme_style::assistant().questionTop; }
 constexpr int GAP          = 6;
+
+// The Assistant's own art, when the theme ships it.
+plate_sprite::Plate s_ownPlate { "assistant_plate.png",   "assistant_plate" };
+plate_sprite::Plate s_ownGlass { "assistant_overlay.png", "assistant_overlay", true };
 // The theme's face is used for the body when it is body-sized. Faces are baked at one size,
 // and a big display face would show a three-word answer; past this it is the compiled 20.
 constexpr int BODY_MAX_LH  = 28;
@@ -132,7 +144,11 @@ void layout() {
     const Ink k = ink();
     const float R = radius();
     lv_obj_set_style_text_color(s_provider, k.item, 0);
-    lv_obj_align(s_provider, LV_ALIGN_CENTER, 0, RING_Y);
+    lv_obj_align(s_provider, LV_ALIGN_CENTER, 0, ring_y());
+    if (theme_style::assistant().providerShow) lv_obj_clear_flag(s_provider, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(s_provider, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_border_width(s_ring, theme_style::assistant().ringWidth, 0);
+    const int STATUS_Y = status_y(), QUESTION_TOP = question_top();
 
     const int sh = lh(s_status);
     s_statusW = (lv_coord_t)fminf(340.0f, glass_w(STATUS_Y - sh, STATUS_Y + sh));
@@ -176,10 +192,12 @@ void refresh(lv_timer_t *) {
     // The ring follows the voice every tick while listening and pulses while thinking. Its
     // largest size is held inside the glass, so a loud voice cannot push it into the bezel.
     static uint32_t tick = 0; ++tick;
+    const int RING_BASE = ring_base(), RING_Y = ring_y();
     lv_coord_t dia = RING_BASE;
     if (st == assistant::Stage::Listening) dia = RING_BASE - 6 + assistant::level() / 2;
     else if (st == assistant::Stage::Thinking) dia = RING_BASE - 4 + (lv_coord_t)((tick % 16) < 8 ? (tick % 8) * 3 : (8 - tick % 8) * 3);
-    const lv_coord_t maxDia = (lv_coord_t)(2.0f * (radius() + RING_Y) - 6.0f);
+    // Held inside the glass: the ring's top may come no nearer the rim than 3 px.
+    const lv_coord_t maxDia = (lv_coord_t)(2.0f * (radius() + (RING_Y < 0 ? RING_Y : -RING_Y)) - 6.0f);
     if (dia > maxDia) dia = maxDia;
     lv_obj_set_size(s_ring, dia, dia);
     lv_obj_align(s_ring, LV_ALIGN_CENTER, 0, RING_Y);
@@ -209,10 +227,15 @@ lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font) {
 
 bool s_artHeld = false;
 void art_acquire() {
-    settings_sprite_hold(SETTINGS_SPRITE_ASSISTANT);
-    s_artHeld = true;
+    const lv_img_dsc_t *ownPlate = plate_sprite::get(s_ownPlate);
+    const lv_img_dsc_t *ownGlass = plate_sprite::get(s_ownGlass);
+    // Borrow Settings' layers only for what the theme does not ship for this screen.
+    if (!ownPlate || !ownGlass) {
+        settings_sprite_hold(SETTINGS_SPRITE_ASSISTANT);
+        s_artHeld = true;
+    }
     if (!s_plate) {
-        if (const lv_img_dsc_t *p = settings_custom_plate()) {
+        if (const lv_img_dsc_t *p = ownPlate ? ownPlate : settings_custom_plate()) {
             s_plate = lv_img_create(s_screen);
             lv_img_set_src(s_plate, p);
             lv_obj_center(s_plate);
@@ -220,7 +243,7 @@ void art_acquire() {
         }
     }
     if (!s_glass) {
-        if (const lv_img_dsc_t *g = settings_custom_overlay()) {
+        if (const lv_img_dsc_t *g = ownGlass ? ownGlass : settings_custom_overlay()) {
             s_glass = lv_img_create(s_screen);
             lv_img_set_src(s_glass, g);
             lv_obj_center(s_glass);
@@ -232,6 +255,8 @@ void art_release() {
     if (s_plate) { lv_obj_del(s_plate); s_plate = nullptr; }
     if (s_glass) { lv_obj_del(s_glass); s_glass = nullptr; }
     if (s_artHeld) { settings_sprite_drop(SETTINGS_SPRITE_ASSISTANT); s_artHeld = false; }
+    plate_sprite::release(s_ownPlate);
+    plate_sprite::release(s_ownGlass);
 }
 
 }  // namespace
@@ -248,14 +273,14 @@ lv_obj_t *assistview::build() {
     lv_obj_set_style_radius(s_ring, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_border_width(s_ring, 4, 0);
     lv_obj_set_style_border_opa(s_ring, LV_OPA_COVER, 0);
-    lv_obj_set_size(s_ring, RING_BASE, RING_BASE);
-    lv_obj_align(s_ring, LV_ALIGN_CENTER, 0, RING_Y);
+    lv_obj_set_size(s_ring, ring_base(), ring_base());
+    lv_obj_align(s_ring, LV_ALIGN_CENTER, 0, ring_y());
 
     // The provider sits inside the ring, small, in the compiled face: "ChatGPT" has to fit a
     // 96 px circle whatever size the theme's face was baked at.
     s_provider = label(s_screen, &lv_font_montserrat_14);
     lv_label_set_long_mode(s_provider, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_provider, RING_BASE - 16);
+    lv_obj_set_width(s_provider, 84 - 16);   // the compiled ring's width, whatever the design's
 
     s_status   = label(s_screen, body_font(theme_font::settings_sel(), &lv_font_montserrat_20));
     s_question = label(s_screen, body_font(theme_font::settings_item(), &lv_font_montserrat_16));
@@ -289,3 +314,12 @@ void assistview::onExit() {
 
 void assistview::onPress() { assistant::press(); }
 void assistview::onTurn(int delta) { if (delta) assistant::turn(delta); }
+
+void assistview::themeReport(char *out, size_t cap) {
+    const theme_style::Assistant &a = theme_style::assistant();
+    snprintf(out, cap, "plate=%s glass=%s ring=%d@%d provider=%d",
+             !s_plate ? "none" : (s_ownPlate.buf ? "own" : "settings"),
+             !s_glass ? "none" : (s_ownGlass.buf ? "own" : "settings"),
+             s_ring ? (int)lv_obj_get_style_width(s_ring, 0) : 0, a.ringY,
+             s_provider ? (int)!lv_obj_has_flag(s_provider, LV_OBJ_FLAG_HIDDEN) : -1);
+}

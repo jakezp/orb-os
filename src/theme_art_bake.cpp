@@ -57,6 +57,8 @@ const Asset ASSETS[] = {
     { "clock_static2.png",     true  },
     { "menu_overlay.png",      true  },
     { "settings_overlay.png",  true  },
+    { "assistant_plate.png",   false },   // THEME_CAPS 60; shown less often than Settings
+    { "assistant_overlay.png", true  },
     { "splash.png",            false },   // boot only, so it loses the space race by design
 };
 constexpr size_t ASSET_N = sizeof(ASSETS) / sizeof(ASSETS[0]);

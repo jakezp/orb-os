@@ -1765,6 +1765,24 @@ int main(int argc, char **argv) {
             printf("[selftest] Pet theme: after leaving \"%s\" (expect every layer 0)\n", off);
             printf("[selftest] Pet theme: %s\n", (layers && sprite && freed) ? "PASS" : "FAIL");
         }
+        // THEME_CAPS 60. The Assistant wears its own plate when the theme ships one, the
+        // Settings one otherwise, and lays the ring out where assistant_style.json says.
+        {
+            const bool themed = theme_select::activeSlug()[0] != 0;
+            const bool own = themed && theme_style::hasAsset("assistant_plate.png");
+            app_shell::selectApp(app_shell::APP_ASSISTANT); pump();
+            for (int i = 0; i < 10; ++i) pump();
+            char on[160];
+            assistview::themeReport(on, sizeof(on));
+            app_shell::selectApp(app_shell::APP_CLOCK); pump();
+            const theme_style::Assistant &a = theme_style::assistant();
+            char ring[32]; snprintf(ring, sizeof(ring), "@%d provider=%d", a.ringY, a.providerShow ? 1 : 0);
+            const bool plateOk = strstr(on, own ? "plate=own" : "plate=settings") ||
+                                 (!own && strstr(on, "plate=none"));
+            printf("[selftest] Assistant theme: \"%s\" (expect %s plate, ring%s)\n", on,
+                   own ? "its own" : "the Settings", ring);
+            printf("[selftest] Assistant theme: %s\n", plateOk && strstr(on, ring) ? "PASS" : "FAIL");
+        }
 
         // ---- the clock reads the time honestly ---------------------------------------
         //

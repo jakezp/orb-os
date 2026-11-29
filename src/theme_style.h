@@ -443,7 +443,12 @@ namespace theme_style {
 //      everything else, in the order listed, and only ever repainted inside their own boxes,
 //      so a sweeping second hand keeps its rate. Absent on every theme before this, and an
 //      Orb below this level draws the still plate, which already shows the same wheels.
-constexpr int THEME_CAPS = 59;
+//  60  an Assistant screen of its own (assistant_style.json, assistant_plate.png,
+//      assistant_overlay.png): a picture behind and glass in front, and the listening ring
+//      and the text lines placed by the design. A theme that ships none of it keeps the
+//      Settings plate and glass the screen has borrowed since it was themed, so nothing
+//      changes for any theme made before this.
+constexpr int THEME_CAPS = 60;
 
 // The most turning wheels a clock design may name (THEME_CAPS 59). Each is one rotate-and-
 // blend inside its own box, so this bounds the work as well as the PSRAM.
@@ -1231,6 +1236,18 @@ struct Settings {
     int      defaultSel   = 0;
 };
 
+// THEME_CAPS 60. The Assistant's own layout, from assistant_style.json. Every default is the
+// constant the screen used before it had a slot, so a theme without the file lays out exactly
+// as it did. Positions are px from the screen centre, negative is up.
+struct Assistant {
+    int  ringY        = -112;   // centre of the listening ring
+    int  ringBase     = 84;     // its diameter at rest
+    int  ringWidth    = 4;
+    bool providerShow = true;   // the provider's name inside the ring
+    int  statusY      = -36;    // centre of the status line(s)
+    int  questionTop  = -8;     // top of the question line
+};
+
 // One line of text on the splash / About screen.
 //
 // Deliberately NOT ClockText: that struct leads with `show`, and these three lines do not
@@ -1624,6 +1641,7 @@ const Weather   &weather();
 const Ticker    &ticker();
 const Menu      &menu();
 const Settings  &settings();
+const Assistant &assistant(); // from /themes/<slug>/assistant_style.json, THEME_CAPS 60
 const Intel     &intel();
 const Pet       &pet();       // from /themes/<slug>/pet_style.json, THEME_CAPS 58
 const Splash    &splash();

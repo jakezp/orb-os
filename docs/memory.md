@@ -66,6 +66,7 @@ weather     444 KB free  -> 1438 KB free      (all five frames, first time on ha
 | **News** | plate + glass | ~1.1 MB |
 | **Stock ticker** | plate, and the strip canvas only when the tape is curved | 424 KB, or ~1.1 MB curved |
 | **Settings** | plate + text canvas | ~700 KB |
+| **Assistant** | its own plate and glass (THEME_CAPS 60), or the Settings ones it borrows | 424 KB, ~1 MB with glass |
 | **Surveillance** | camera view | not yet on the contract |
 
 Always resident, on top of whatever app is up:
