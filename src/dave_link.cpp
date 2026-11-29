@@ -44,6 +44,7 @@ volatile Job s_job = Job::None;
 char s_name[41] = "Orb";
 lv_obj_t *s_panel = nullptr;
 dave_link::Timing s_timing = {};   // the last http(), written and read on the worker task
+bool s_quick = false;              // quickPost(): short connect, no rediscovery
 
 void set_error(const char *fmt, ...) {
     char b[sizeof(s_error)];
@@ -214,7 +215,7 @@ Reply http(const char *method, const char *target, const char *extraHeaders,
     WiFiClient c;
     c.setTimeout(timeoutMs / 1000 + 1);
     uint32_t mark = millis();
-    if (!c.connect(s_host, s_port, 3000)) { r.status = -3; return r; }
+    if (!c.connect(s_host, s_port, s_quick ? 300 : 3000)) { r.status = -3; return r; }
     s_timing.connect = millis() - mark; mark = millis();
     char head[512];
     const int hl = snprintf(head, sizeof(head),
@@ -518,6 +519,13 @@ bool dave_link::setHost(const char *hostPort) {
 void dave_link::release(uint8_t *buf) { if (buf) heap_caps_free(buf); }
 dave_link::Timing dave_link::lastTiming() { return s_timing; }
 
+int dave_link::quickPost(const char *target, uint32_t timeoutMs) {
+    s_quick = true;
+    const int st = request("POST", target, nullptr, 0, nullptr, nullptr, nullptr, timeoutMs);
+    s_quick = false;
+    return st;
+}
+
 int dave_link::request(const char *method, const char *target, const uint8_t *body, size_t len,
                        const char *ctype, uint8_t **out, size_t *outLen, uint32_t timeoutMs) {
     if (out) *out = nullptr;
@@ -537,7 +545,7 @@ int dave_link::request(const char *method, const char *target, const uint8_t *bo
         snprintf(headers, sizeof(headers), "X-Orb-Device: %s\r\nX-Orb-Counter: %llu\r\nX-Orb-Time: %lld\r\nX-Orb-Sig: %s\r\n",
                  s_device, (unsigned long long)counter, (long long)now, sig);
         r = http(method, target, headers, body, len, ctype, timeoutMs);
-        if (r.status == -3 && attempt == 0 && discover()) { s_savePending = true; continue; }
+        if (r.status == -3 && attempt == 0 && !s_quick && discover()) { s_savePending = true; continue; }
         if (r.status > 0) {
             char bh[65], want[65];
             sha256_hex(r.body ? r.body : (const uint8_t *)"", r.len, bh);

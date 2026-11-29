@@ -47,6 +47,10 @@ namespace dave_link {
     int  request(const char *method, const char *target, const uint8_t *body, size_t len,
                  const char *contentType, uint8_t **out, size_t *outLen, uint32_t timeoutMs);
     void release(uint8_t *buf);
+    // A signed POST with no body whose reply is only checked, never kept, with a short connect
+    // (300 ms) and overall limit and no Bonjour retry: for the warm-up as listening starts,
+    // which must not hold up the recording. Same thread rules as request().
+    int  quickPost(const char *target, uint32_t timeoutMs);
     // Where the last request's time went, in ms: connect, sending the body, waiting for the
     // reply's first line, reading the reply. For the Assistant's timing log.
     struct Timing { uint32_t connect, upload, wait, read; };

@@ -170,7 +170,22 @@ void run_question() {
     int16_t *pcm = (int16_t *)(wav + 44);
     if (!audio_mic_enable(true)) { heap_caps_free(wav); fail("The microphone didn't start."); return; }
     if (s_followUp) audio_play(AUDIO_WIND);   // the same "I'm listening" tick the wake word gets
-    if (s_byWake || s_followUp) { vTaskDelay(pdMS_TO_TICKS(180)); audio_mic_enable(false); audio_mic_enable(true); }   // past the tick, stale samples dropped
+    // Tell Dave a question is coming, so it can open the model's session (seconds, when it has
+    // gone cold) and wake its speech while we listen. Dave answers at once and does the work in
+    // the background; on the LAN this takes tens of ms, and under a second if Dave is away. It
+    // runs in the tick's dead time when there is one, and the mic's buffer covers the rest.
+    const uint32_t tw = millis();
+    {
+        char warm[64];
+        snprintf(warm, sizeof(warm), "/orb/v1/warm?provider=%s%s", ALL[s_provider].id, s_fresh ? "&new=1" : "");
+        const int ws = dave_link::quickPost(warm, 600);
+        Serial.printf("[assist] warm-up %d in %lu ms\n", ws, (unsigned long)(millis() - tw));
+    }
+    if (s_byWake || s_followUp) {              // past the tick, stale samples dropped
+        const uint32_t spent = millis() - tw;
+        if (spent < 180) vTaskDelay(pdMS_TO_TICKS(180 - spent));
+        audio_mic_enable(false); audio_mic_enable(true);
+    }
     set_stage(Stage::Listening);
     status("Listening...");
     set_text(s_t->q, sizeof(s_t->q), "");
