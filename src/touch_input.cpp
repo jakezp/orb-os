@@ -39,8 +39,8 @@ constexpr int      SWIPE_MIN_PX = 70;    // vertical travel that makes a swipe
 constexpr uint32_t SWIPE_MAX_MS = 800;
 constexpr int      DETENT_PX    = 38;    // drag distance per knob detent
 // "Swipe up for the menu" only counts when it starts in the bottom band of the glass, like a
-// phone's home gesture, on every screen. A swipe up anywhere else does nothing (or scrolls,
-// on a screen that scrolls), so a stray upward drag never leaves the app.
+// phone's home gesture, on every screen. A swipe up anywhere else is a drag, a knob turn,
+// so a stray upward drag never leaves the app.
 constexpr int      EDGE_BAND_PX = 80;
 
 bool     s_down = false;
@@ -162,8 +162,10 @@ bool touch_input::poll(bool screenIdle) {
         // Live scrolling: one detent per DETENT_PX of vertical travel, delivered as the
         // finger moves rather than on lift, so a list follows the finger. Finger up is a
         // turn left, finger down a turn right.
-        if (!s_swallow && !s_edge && scrolling_screen() &&
-            abs(s_y - s_y0) > abs(s_x - s_x0)) {
+        // Every screen, as the knob works on every screen: a drag is a turn wherever a turn
+        // means something (the clock's face, the tracker's selection, the pet...). Only a
+        // drag from the bottom band is held back, because that one may be a swipe for the menu.
+        if (!s_swallow && !s_edge && abs(s_y - s_y0) > abs(s_x - s_x0)) {
             const int steps = (s_y - s_yRef) / DETENT_PX;
             if (steps != 0) {
                 s_yRef += steps * DETENT_PX;
