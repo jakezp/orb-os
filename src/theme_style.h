@@ -553,6 +553,10 @@ struct Clock {
     // design that draws anything above its second hand other than the glass falls back to
     // ticking rather than drawing the layers in the wrong order.
     bool      secondSweep = false;
+    // The shortest time between sweep frames, ms. 33 (about 30 fps) unless the design asks for
+    // less: a long centre second hand repaints a big box every frame, and at 30 fps it took
+    // 80% of the UI core on the Accutron face and left the knob and touch sluggish.
+    int       sweepMinMs  = 33;
     // THEME_CAPS 52. The railway stop on that sweep: 58.5 seconds round, then a wait at 12.
     // Read only while sweeping, and only when this design asked for it.
     bool      secondRailway = false;

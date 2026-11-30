@@ -1,4 +1,7 @@
 #include "theme_font.h"
+#if defined(ESP_PLATFORM)
+#include "lv_psram_alloc.h"   // orb_lv_ext_depth
+#endif
 #include "theme_art.h"
 #include "theme_select.h"
 #include "custom_text.h"
@@ -169,6 +172,14 @@ void begin() {
     s_drv.tell_cb  = fs_tell;
     lv_fs_drv_register(&s_drv);
 
+#if defined(ESP_PLATFORM)
+    // Every allocation the font parser makes goes to PSRAM. lv_font_load() builds each face
+    // out of many small pieces (glyph tables, cmaps, kerning), and small LVGL allocations
+    // otherwise land in internal RAM: Accutron's 24 faces took 34 KB of it, leaving 28 KB for
+    // WiFi and TLS where Steam Punk left 62. Glyphs are read from the faces as text draws,
+    // which PSRAM serves through the cache without trouble.
+    ++orb_lv_ext_depth;
+#endif
     for (int i = 0; i < S_COUNT; ++i) {
         const uint8_t *data = nullptr;
         size_t len = 0;
@@ -196,6 +207,9 @@ void begin() {
         s_font[i] = f;
         ++s_loaded;
     }
+#if defined(ESP_PLATFORM)
+    --orb_lv_ext_depth;
+#endif
 #ifdef ARDUINO
     Serial.printf("[theme_font] %d of %d slots loaded from the theme\n", s_loaded, (int)S_COUNT);
 #endif

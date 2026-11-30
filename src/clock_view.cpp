@@ -2155,7 +2155,8 @@ static uint32_t sweep_period() {
     // QSPI, roughly as much again. Measured: 26 ms of work held 13 frames a second at a 70 ms
     // period, and 52 ms of work could not hold 25 at a 40 ms one.
     float ms = s_sweepMs * 2.0f;
-    if (ms < 33.0f) ms = 33.0f;
+    const float floorMs = (float)theme_style::clock().sweepMinMs;   // 33 unless the design slows it
+    if (ms < floorMs) ms = floorMs;
     if (ms > 150.0f) ms = 150.0f;
     return (uint32_t)ms;
 }
