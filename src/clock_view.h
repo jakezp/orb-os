@@ -85,12 +85,6 @@ namespace clockview {
     // watchmaker would quote (8 is 28,800, 4 is 14,400).
     int       sweepBeat();
     long      sweepDiffersBy(int *x, int *y);
-    // THEME_CAPS 59. Turns every wheel of the design on, on a sweeping and on a ticking dial,
-    // and compares each with a full compose at the same instant. Pixels more than one level
-    // apart, worst of the two in *seam; pixels the turn itself changed in *turned; microseconds the
-    // fastest wheel's repaint plus its sweep frame took on average, against a plain sweep
-    // frame, in *gearUs / *plainUs. Returns false when the design has no wheels or no plate to draw on.
-    bool      gearCheck(long *seam, long *turned, long *gearUs, long *plainUs);
     // What a 565 colour blended with itself comes back as, which is the one piece of
     // arithmetic the Multiply and Screen blends on a hand turn on. White multiplied by
     // white has to stay white, or the hand's own image box prints a grey rectangle onto

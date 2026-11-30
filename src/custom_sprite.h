@@ -3,7 +3,6 @@
 // FACE_CUSTOM compositor blits/rotates. See custom_sprite.cpp.
 #pragma once
 #include <stdint.h>
-#include <stddef.h>
 
 struct CustomSprite { const uint8_t *data; int w, h; };  // RGB565+alpha, 3 bytes/px (lo,hi,alpha)
 
@@ -27,10 +26,4 @@ CustomSprite    custom_shadow(int hand);  // hand 0=hour, 1=minute, 2=second
 const uint16_t *wind_background(int &w, int &h);   // wind_bg.png, OPAQUE RGB565: the wind screen covers the clock
 CustomSprite    wind_crank();        // wind_crank.png, turned by the knob about its own pivot
 CustomSprite    wind_crank_shadow(); // wind_crank_shadow.png, same size and pivot as the crank
-// THEME_CAPS 59. Turning wheel i of the clock design (theme_style::Clock::gear), RGB565+alpha,
-// decoded from the card on first use and given back by custom_sprite_release(). {nullptr,0,0}
-// when the design names no such wheel, the file is not declared, or it did not decode.
-CustomSprite    custom_gear(int i);
-// Bytes of decoded wheel pixels held right now, so the self-test can see them given back.
-size_t          custom_gear_bytes();
 void            custom_sprite_release();  // free all decoded PSRAM buffers; next call re-decodes

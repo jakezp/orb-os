@@ -28,7 +28,6 @@
 #include "cloud_image.h"
 #include "aircraft.h"
 #include "clock_view.h"
-#include "custom_sprite.h"   // the turning wheels self-test
 #include "theme_audio.h"
 #include "intel_view.h"
 #include "ticker_view.h"
@@ -1321,13 +1320,7 @@ int main(int argc, char **argv) {
         // degrees is indistinguishable from a hand at zero, which is exactly the frame that
         // hides a rotation bug. LVGL skips the transform entirely at angle 0.
         const int settleMs = getenv("SIM_SETTLE_MS") ? atoi(getenv("SIM_SETTLE_MS")) : 400;
-        // SIM_SHOT_ONLY=<index> photographs one app; SIM_CLOCK_FRAMES=<n> takes n frames of
-        // the clock a second apart (-f0, -f1, ...), which is how a turning wheel or a
-        // sweeping hand is checked between frames rather than in one.
-        const int onlyIdx = getenv("SIM_SHOT_ONLY") ? atoi(getenv("SIM_SHOT_ONLY")) : -1;
-        const int clockFrames = getenv("SIM_CLOCK_FRAMES") ? atoi(getenv("SIM_CLOCK_FRAMES")) : 0;
         for (int idx = 0; idx < app_shell::count(); ++idx) {
-            if (onlyIdx >= 0 && idx != onlyIdx) continue;
             app_shell::selectApp(idx);
             // SIM_SETTINGS_ABOUT=1 pushes into the About sub-page once Settings is up, so a
             // themeshot can check what is otherwise three knob presses deep and never
@@ -1352,23 +1345,6 @@ int main(int argc, char **argv) {
                 SDL_SaveBMP(surf, path);
                 SDL_FreeSurface(surf);
                 printf("[sim] themeshot: %s\n", path);
-            }
-            for (int f = 0; idx == app_shell::APP_CLOCK && f < clockFrames; ++f) {
-                // The tick advanced by hand, as the main loop does: without it no LVGL timer
-                // fires here and the clock's own tick, which is what is being photographed,
-                // never runs.
-                for (int i = 0; i < 500; ++i) { lv_tick_inc(2); lv_timer_handler(); SDL_Delay(2); }
-                lv_refr_now(NULL);
-                SDL_RenderClear(s_ren);
-                SDL_RenderCopy(s_ren, s_tex, NULL, NULL);
-                if (SDL_Surface *fs = SDL_CreateRGBSurfaceWithFormat(0, ow, oh, 32, SDL_PIXELFORMAT_ARGB8888)) {
-                    SDL_RenderReadPixels(s_ren, NULL, SDL_PIXELFORMAT_ARGB8888, fs->pixels, fs->pitch);
-                    char path[300];
-                    snprintf(path, sizeof(path), "%s-%d-Clock-f%d.bmp", themeShot, idx, f);
-                    SDL_SaveBMP(fs, path);
-                    SDL_FreeSurface(fs);
-                    printf("[sim] themeshot: %s\n", path);
-                }
             }
         }
         // ...and the app switcher itself, which no per-app capture ever shows because it
@@ -2140,28 +2116,6 @@ int main(int argc, char **argv) {
                        off < 0 ? 0 : off, SCREEN_W * SCREEN_H,
                        off >= 200 ? [&]{ static char b[48]; snprintf(b, sizeof(b), ", at %d,%d", dx, dy); return b; }() : "");
                 clockview::setSweep(-1);
-                // THEME_CAPS 59. Turning wheels repaint only their own boxes, into the caches
-                // a sweeping hand restores from and straight onto a ticking face. Either way
-                // the result has to be the picture a full compose makes at the same angles,
-                // or the wheel leaves a seam where its box ends. And the turn has to change
-                // something, or this would pass on a wheel that never moved.
-                {
-                    long seam, turned, gearUs, plainUs;
-                    if (clockview::gearCheck(&seam, &turned, &gearUs, &plainUs)) {
-                        printf("[selftest] turning wheels repaint without a seam: %s"
-                               " (%ld pixels more than a level from a whole recompose, the turn changed %ld;"
-                               " fastest wheel's repaint + sweep frame %ld us, plain sweep frame %ld us)\n",
-                               seam >= 0 && seam < 40 && turned > 500 ? "PASS" : "FAIL",
-                               seam, turned, gearUs, plainUs);
-                        const size_t held = custom_gear_bytes();
-                        custom_sprite_release();
-                        printf("[selftest] turning wheels are given back on exit: %s (%u KB held, %u KB after)\n",
-                               held > 0 && custom_gear_bytes() == 0 ? "PASS" : "FAIL",
-                               (unsigned)(held / 1024), (unsigned)(custom_gear_bytes() / 1024));
-                    } else {
-                        printf("[selftest] turning wheels: n/a (this theme turns none)\n");
-                    }
-                }
                 app_shell::setCaptured(false);
             }
 

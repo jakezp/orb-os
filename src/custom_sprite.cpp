@@ -367,35 +367,6 @@ CustomSprite custom_hand(int kind) {
     return { s_hand[kind], s_handW[kind], s_handH[kind] };
 }
 
-namespace {
-uint8_t *s_gear[theme_style::GEAR_MAX] = { nullptr };
-int      s_gearW[theme_style::GEAR_MAX] = { 0 }, s_gearH[theme_style::GEAR_MAX] = { 0 };
-bool     s_gearTried[theme_style::GEAR_MAX] = { false };
-}  // namespace
-
-// Theme-only, like a shadow: no compiled wheel exists, because a firmware that shipped one
-// would turn a picture over a movement it has never seen. Not baked into flash either; a
-// wheel is a few tens of KB and decodes from the card in milliseconds on entering the clock.
-CustomSprite custom_gear(int i) {
-    const theme_style::Clock &cs = theme_style::clock();
-    if (i < 0 || i >= cs.gearN || i >= theme_style::GEAR_MAX) return { nullptr, 0, 0 };
-    if (!s_gearTried[i]) {
-        s_gearTried[i] = true;
-        const theme_style::Gear &g = cs.gear[i];
-        uint8_t *o = nullptr; int w = 0, h = 0;
-        if (decode_sd_first(g.file, nullptr, 0, true, o, w, h, "gear")) {
-            s_gear[i] = o; s_gearW[i] = w; s_gearH[i] = h;
-        }
-    }
-    return { s_gear[i], s_gearW[i], s_gearH[i] };
-}
-
-size_t custom_gear_bytes() {
-    size_t n = 0;
-    for (int i = 0; i < theme_style::GEAR_MAX; ++i) if (s_gear[i]) n += (size_t)s_gearW[i] * s_gearH[i] * 3;
-    return n;
-}
-
 // Drop every decoded PSRAM buffer and reset the "tried" flags so the next call to
 CustomSprite custom_shadow(int hand) {
     if (hand < 0 || hand > 2) return { nullptr, 0, 0 };
@@ -427,10 +398,6 @@ void custom_sprite_release() {
             heap_caps_free(s_hand[i]);
         }
         s_hand[i] = nullptr; s_handW[i] = 0; s_handH[i] = 0;
-    }
-    for (int i = 0; i < theme_style::GEAR_MAX; ++i) {
-        if (s_gear[i]) { freed += (size_t)s_gearW[i] * s_gearH[i] * 3; heap_caps_free(s_gear[i]); }
-        s_gear[i] = nullptr; s_gearW[i] = s_gearH[i] = 0; s_gearTried[i] = false;
     }
     s_plateTried = s_overlayTried = s_splashOvTried = false;
     // Every slot, shadows included. This said 5, from before the shadows took slots 5-7, so

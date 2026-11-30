@@ -436,32 +436,14 @@ namespace theme_style {
 //      this level ignores the file and every one of those assets and keeps that stock look,
 //      so Studio should warn rather than refuse: nothing is drawn wrong, it is just not
 //      dressed.
-//  59  turning wheels on the clock (Clock::gears): up to GEAR_MAX images a theme cuts out of
-//      its own movement, each turned about its own pivot at a constant rate tied to the wall
-//      clock (degPerSec, signed, so meshing wheels turn opposite ways; 0.1 is the minute
-//      hand's 6 degrees a minute, 6 the seconds). Drawn directly above the plate and below
-//      everything else, in the order listed, and only ever repainted inside their own boxes,
-//      so a sweeping second hand keeps its rate. Absent on every theme before this, and an
-//      Orb below this level draws the still plate, which already shows the same wheels.
+//  59  withdrawn: turning clock wheels (Clock::gears) were added and taken out again on
+//      2026-11-30. No theme may rely on it; the number stays used so 60 keeps its meaning.
 //  60  an Assistant screen of its own (assistant_style.json, assistant_plate.png,
 //      assistant_overlay.png): a picture behind and glass in front, and the listening ring
 //      and the text lines placed by the design. A theme that ships none of it keeps the
 //      Settings plate and glass the screen has borrowed since it was themed, so nothing
 //      changes for any theme made before this.
 constexpr int THEME_CAPS = 60;
-
-// The most turning wheels a clock design may name (THEME_CAPS 59). Each is one rotate-and-
-// blend inside its own box, so this bounds the work as well as the PSRAM.
-constexpr int GEAR_MAX = 6;
-
-struct Gear {
-    bool  show      = false;
-    char  file[28]  = "";        // a PNG the theme declares in theme.json "assets"
-    int   pivotX    = 0, pivotY = 0;     // the turning point, in the image's own pixels
-    int   x         = 233, y    = 233;   // where that point sits on the dial
-    float degPerSec = 0.0f;      // signed: positive is clockwise
-    float phase     = 0.0f;      // degrees at local midnight
-};
 
 // The most extra background frames a theme may name. Not a storage limit, which Studio
 // enforces in bytes because only Studio knows the resolution: this is the ceiling on how
@@ -547,13 +529,6 @@ struct Clock {
     Hand      hand[5];                        // 0=hour 1=minute 2=second 3=static1 4=static2
     int       order[5] = { 3, 4, 0, 1, 2 };   // back-to-front draw order, kind indices
     int       orderN   = 5;
-    // THEME_CAPS 59. Turning wheels between the plate and everything above it. gearN 0 is a
-    // still movement, which is every theme before this. gearFps caps how often they are
-    // repainted and gearStepDeg how far one must have turned before it is worth repainting.
-    Gear      gear[GEAR_MAX];
-    int       gearN       = 0;
-    int       gearFps     = 10;
-    float     gearStepDeg = 0.5f;
     // Shadows cast by ONE light that does not move with the hands.
     //
     // The hand's own sprite cannot carry this: a shadow painted into it turns with the
