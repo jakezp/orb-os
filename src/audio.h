@@ -73,6 +73,12 @@ void audio_release_pcm(const uint8_t *pcm);
 void audio_play_pcm_mono(const uint8_t *pcm, size_t bytes, bool ignoreMute = false);
 // True while `pcm` is queued or playing.
 bool audio_pcm_playing(const uint8_t *pcm);
+// Play a theme sound round and round with no gap between passes, for a hum rather than a tick
+// (clock_style "tickLoop"). Call it every second for as long as it should sound: it stops by
+// itself 2.5 s after the last call, or at audio_loop_stop(), quiet(), or any other sound.
+// It never cuts into a sound already playing; it starts once that has finished.
+void audio_loop_pcm(const uint8_t *pcm, size_t bytes, int trimPct);
+void audio_loop_stop();
 // millis() when the last mono PCM's first samples went to the codec; 0 while it is queued.
 uint32_t audio_pcm_started();
 // The level mono playback (spoken answers) uses, 0..100, independent of the alert volume; -1

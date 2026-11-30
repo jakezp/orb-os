@@ -86,6 +86,11 @@ static volatile uint32_t s_gen = 0;
 // Which caller-owned buffer the task is reading right now, or null. The owner watches this
 // before freeing; see audio_release_pcm().
 static const uint8_t *volatile s_playingPcm = nullptr;
+// A theme sound played over and over with no gap (audio_loop_pcm): the Accutron's hum. It
+// carries on only while somebody keeps asking for it, until s_loopUntil, so a screen that
+// stops (left, asleep, night) silences it within a couple of seconds without having to say so.
+static volatile bool     s_pcmLoop = false;
+static volatile uint32_t s_loopUntil = 0;
 
 // A file to stream, and whether what is playing right now must be allowed to finish. A chime
 // is SUSTAINED: it is the one sound on this device long enough that being cut off is a fault
@@ -411,7 +416,10 @@ static void play_cue(int cue) {
     } else if (cue == 6 || cue == 7) {              // a theme's own sound, from the SD card
         if (s_pcm && s_pcmLen >= 2) {
             s_playingPcm = s_pcm;
-            if (s_pcmMono) play_pcm_mono(s_pcm, s_pcmLen); else play_pcm(s_pcm, s_pcmLen);
+            const uint32_t g0 = s_gen;
+            do {
+                if (s_pcmMono) play_pcm_mono(s_pcm, s_pcmLen); else play_pcm(s_pcm, s_pcmLen);
+            } while (s_pcmLoop && s_gen == g0 && !quiet() && (int32_t)(s_loopUntil - millis()) > 0);
             s_playingPcm = nullptr;
         }
     } else if (cue >= AUDIO_PET_CHIRP && cue <= AUDIO_PET_SAD) {
@@ -560,6 +568,7 @@ void audio_play_pcm(const uint8_t *pcm, size_t bytes, bool ignoreMute, int trimP
     s_trimGain = t * t;
     s_pcm = pcm; s_pcmLen = bytes;
     s_pcmMono = false;
+    s_pcmLoop = false;
     s_cue = ignoreMute ? 7 : 6;
     ++s_gen;
     if (s_sem) xSemaphoreGive(s_sem);
@@ -592,6 +601,28 @@ void audio_play_pcm_mono(const uint8_t *pcm, size_t bytes, bool ignoreMute) {
 }
 
 bool audio_pcm_playing(const uint8_t *pcm) { return pcm && s_playingPcm == pcm; }
+
+void audio_loop_pcm(const uint8_t *pcm, size_t bytes, int trimPct) {
+    if (!s_ok || quiet() || !pcm || bytes < 2 || trimPct <= 0) { audio_loop_stop(); return; }
+    const float t = (trimPct > 100 ? 100 : trimPct) / 100.0f;
+    s_loopUntil = millis() + 2500;
+    if (s_pcmLoop && s_playingPcm == pcm) { s_trimGain = t * t; return; }   // already humming
+    if (s_sustained || s_playingPcm) return;   // a chime, an alert or a voice: wait for it
+    s_trimGain = t * t;
+    s_pcm = pcm; s_pcmLen = bytes;
+    s_pcmMono = false;
+    s_pcmLoop = true;
+    s_playingPcm = pcm;
+    s_cue = 6;
+    ++s_gen;
+    if (s_sem) xSemaphoreGive(s_sem);
+}
+
+void audio_loop_stop() {
+    if (!s_pcmLoop) return;
+    s_pcmLoop = false;
+    s_loopUntil = 0;   // the loop ends at the end of the pass it is in, under a second
+}
 uint32_t audio_pcm_started() { return s_pcmStarted; }
 
 void audio_set_voice_level(int pct) { s_voiceLevel = pct < 0 ? -1 : (pct > 100 ? 100 : pct); }

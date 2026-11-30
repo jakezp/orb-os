@@ -604,6 +604,7 @@ void load() {
             if (doc["plateFollow"].is<int>()) s_clock.plateFollow = doc["plateFollow"].as<int>();
             // Clamped to the three real values. This arrives in a file on a removable card,
             // and a rate of 0 would be a division by zero in the timer that reads it.
+            if (doc["tickLoop"].is<bool>())          s_clock.tickLoop = doc["tickLoop"].as<bool>();
             if (doc["tickRate"].is<int>()) {
                 const int r = doc["tickRate"].as<int>();
                 // The rates real movements run at. Horology counts beats per hour and each of

@@ -15,6 +15,8 @@
 // theme_audio and wind_notice do it.
 #define audio_play_pcm(p, n, m, t) ((void)0)
 #define audio_tick_level() 100
+#define audio_loop_pcm(p, n, t) ((void)(p), (void)(n))
+#define audio_loop_stop() ((void)0)
 #endif
 #ifdef ARDUINO
 #include <Arduino.h>
@@ -3034,7 +3036,12 @@ static void beat_cb(lv_timer_t * /*t*/) {
         if (age < TICK_QUIET_MS) level = 0;
         else if (age < TICK_QUIET_MS + TICK_FADE_MS)
             level = (int)((float)level * (float)(age - TICK_QUIET_MS) / (float)TICK_FADE_MS);
-        if (level > 0) {
+        if (theme_style::clock().tickLoop) {
+            // A hum: one take, round and round, kept alive by this call once a second.
+            size_t n = 0;
+            const uint8_t *pcm = level > 0 ? theme_audio::firstTick(n) : nullptr;
+            if (pcm) audio_loop_pcm(pcm, n, level); else audio_loop_stop();
+        } else if (level > 0) {
             size_t n = 0;
             if (const uint8_t *pcm = theme_audio::nextTick(n)) audio_play_pcm(pcm, n, false, level);
         }
@@ -3756,6 +3763,7 @@ void clockview::onEnter() {
 }
 
 void clockview::onExit() {
+    audio_loop_stop();   // a hum stops with the face, not 2.5 s later
     // 1.3 MB of hand layers, given back like every other screen's art. The Flight Tracker
     // wants ~1.4 MB of its own on the way in and this is the budget it comes out of.
     layers_free();

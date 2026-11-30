@@ -107,6 +107,11 @@ void theme_audio::testBag(int n, uint8_t *out, int draws) {
 
 int theme_audio::tickCount() { return s_tickN; }
 
+const uint8_t *theme_audio::firstTick(size_t &bytes) {
+    bytes = s_tickN > 0 ? s_tickLen[0] : 0;
+    return s_tickN > 0 ? s_tick[0] : nullptr;
+}
+
 const uint8_t *theme_audio::nextTick(size_t &bytes) {
     bytes = 0;
     if (s_tickN <= 0) return nullptr;

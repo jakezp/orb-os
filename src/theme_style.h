@@ -510,6 +510,10 @@ struct Clock {
     // second is the same movement at a quarter speed: a different object. The rate belongs to
     // the recording, which is why it travels with the theme rather than sitting in Settings.
     int       tickRate = 1;
+    // Play the tick set as one continuous sound instead of once a beat: a hum, for a
+    // tuning-fork movement that never ticks. The take should be a whole number of cycles
+    // long so the passes join without a seam.
+    bool      tickLoop = false;
     // THEME_CAPS 55. A moving background: how many extra frames the theme ships, how fast
     // they run, and how often they are allowed to. Frames is 0 for a still plate, which is
     // every theme that existed before this.

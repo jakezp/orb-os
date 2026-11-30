@@ -52,6 +52,7 @@ int tickCount();
 // The next click to play, taking them in order and looping. Null when the theme ships none.
 // Advances the cursor, so call it once per tick and not for a preview.
 const uint8_t *nextTick(size_t &bytes);
+const uint8_t *firstTick(size_t &bytes);   // take 1, for a looped hum (clock_style tickLoop)
 
 // Simulator only: the sequence that WOULD be played for n clips, without needing any audio
 // loaded. Checked rather than asserted in a comment.
